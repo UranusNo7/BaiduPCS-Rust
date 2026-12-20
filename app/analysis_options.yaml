@@ -3,6 +3,10 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - lib/src/rust/**
+    # Vendored cargokit build tool (invoked by the Rust build plugin with its
+    # own package resolution). Without this, a fresh checkout where only the
+    # app's `flutter pub get` ran reports its unresolved transitive imports.
+    - rust_builder/**
   language:
     strict-casts: true
     strict-raw-types: true
