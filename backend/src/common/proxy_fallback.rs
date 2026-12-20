@@ -611,10 +611,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_and_increment_flap_outside_window() {
-        let mgr = ProxyFallbackManager::new();
-        // 模拟很久以前恢复（超过稳定窗口）
-        *mgr.last_proxy_restore_time.lock().await =
-            Some(Instant::now() - Duration::from_secs(600));
+        let mut mgr = ProxyFallbackManager::new();
+        // 模拟恢复时间已超过稳定窗口。不要用 `Instant::now() - 600s`：
+        // Windows 新开机/CI runner 的单调时钟可能还不到 600 秒，减法会
+        // 直接 panic（overflow when subtracting duration from instant）。
+        // 把窗口设为 0 并记录“刚刚恢复”，elapsed >= 0 即不在 (0, 0) 内，
+        // 稳定地覆盖“窗口外重置 flap_count”的分支。
+        mgr.stability_window = Duration::ZERO;
+        *mgr.last_proxy_restore_time.lock().await = Some(Instant::now());
 
         mgr.flap_count.store(5, Ordering::SeqCst);
 
