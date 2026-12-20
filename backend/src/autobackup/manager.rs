@@ -8754,6 +8754,11 @@ impl AutoBackupManager {
             }
         }
 
+        // 0.1 释放统一通知监听循环的长期 sender：`notification_rx.recv()` 随之返回 None，
+        // 监听任务退出并不再持有 `Arc<AutoBackupManager>`（否则 shutdown 后 manager 仍被
+        // 自身任务保活，进而连带旧 AppState 的 manager 池 / 数据库句柄无法释放）。
+        *self.backup_notification_tx.write() = None;
+
         // 1. 暂停所有正在执行的任务
         tracing::info!("暂停所有正在执行的任务...");
         for task_ref in self.tasks.iter() {

@@ -34,6 +34,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 /// 进入全局只读保护模式的原因（仅后端诊断用，以 `info` 级日志打印）。
@@ -293,6 +294,8 @@ pub struct AppState {
     pub persistence_manager: Arc<Mutex<PersistenceManager>>,
     /// 🔥 WebSocket 管理器
     pub ws_manager: Arc<WebSocketManager>,
+    /// 🔥 传输无关的 Core 事件总线（FFI 订阅者消费；与 WebSocket 旁路同步发布）
+    pub core_events: Arc<crate::core::CoreEventBus>,
     /// 🔥 快照管理器（加密文件映射，独立于自动备份管理器）
     pub snapshot_manager: Arc<SnapshotManager>,
     /// 🔥 备份记录管理器（供 autobackup 复用）
@@ -384,6 +387,22 @@ pub struct AppState {
 
     /// 跨账号复制 / 移动任务表与待撤销分享台账
     pub cross_account_jobs: Arc<crate::cross_account::CrossAccountRegistry>,
+
+    /// 生命周期取消令牌：`shutdown` 时 cancel，由本实例启动的周期任务（VIP ticker、
+    /// 孤儿临时目录清理、已结束任务回收）据此退出；避免旧 Core 被后台任务永久保活，
+    /// 也避免同进程再次启动时后台循环叠加。
+    pub(crate) shutdown_token: CancellationToken,
+    /// 由本实例启动的后台任务句柄；`shutdown` 时统一等待/中止退出。
+    background_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// 孤儿临时目录清理循环是否已在本实例启动（替代原函数内 `static STARTED`）。
+    orphan_sweep_started: Arc<AtomicBool>,
+    /// 已结束任务内存回收循环是否已在本实例启动（替代原函数内 `static STARTED`）。
+    reclaim_loop_started: Arc<AtomicBool>,
+    /// 自动备份单例的强引用。
+    ///
+    /// 无活跃账号时 `autobackup_managers` 池没有注册位，但初始化仍会创建并启动单例；
+    /// 这里持有一份以保证 `shutdown` 能调用 `AutoBackupManager::shutdown()` 并释放。
+    autobackup_singleton: Arc<RwLock<Option<Arc<AutoBackupManager>>>>,
 }
 
 impl AppState {
@@ -459,18 +478,17 @@ impl AppState {
         let folder_download_manager = Arc::new(FolderDownloadManager::new(
             config.download.download_dir.clone(),
         ));
-        // 🔥 待办文件补任务兜底循环：拿不到槽位而退回 pending_files 的文件，
-        //    在文件夹一个子任务都没在跑时没有任何事件驱动，靠这个循环兜住
-        folder_download_manager.start_pending_refill_loop();
 
         // 🔥 创建持久化管理器
         let base_dir = std::path::Path::new(".");
-        let mut persistence_manager = PersistenceManager::new(config.persistence.clone(), base_dir);
-        persistence_manager.start();
-        info!("持久化管理器已启动");
+        let persistence_manager = PersistenceManager::new(config.persistence.clone(), base_dir);
 
-        // 🔥 创建 WebSocket 管理器
-        let ws_manager = Arc::new(WebSocketManager::new());
+        // 🔥 创建 Core 事件总线与 WebSocket 管理器（所有经 ws_manager 发布的
+        //    TaskEvent 会同步进入总线，供 FFI 订阅者消费）
+        let core_events = Arc::new(crate::core::CoreEventBus::new());
+        let ws_manager = Arc::new(WebSocketManager::with_core_event_bus(Arc::clone(
+            &core_events,
+        )));
         info!("WebSocket 管理器已创建");
 
         // 🔥 创建备份记录管理器和快照管理器（独立于自动备份管理器）
@@ -644,6 +662,7 @@ impl AppState {
             config: Arc::new(RwLock::new(config)),
             persistence_manager: Arc::new(Mutex::new(persistence_manager)),
             ws_manager,
+            core_events,
             snapshot_manager,
             backup_record_manager,
             encryption_config_store: Arc::new(RwLock::new(None)),
@@ -657,6 +676,11 @@ impl AppState {
             decrypt_semaphore,
             share_sync_manager: Arc::new(RwLock::new(None)),
             cross_account_jobs: Arc::new(crate::cross_account::CrossAccountRegistry::default()),
+            shutdown_token: CancellationToken::new(),
+            background_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            orphan_sweep_started: Arc::new(AtomicBool::new(false)),
+            reclaim_loop_started: Arc::new(AtomicBool::new(false)),
+            autobackup_singleton: Arc::new(RwLock::new(None)),
         };
 
         crate::notification::set_task_event_inspector(Arc::new(AppStateNotificationInspector {
@@ -665,6 +689,17 @@ impl AppState {
             autobackup_managers: Arc::clone(&state.autobackup_managers),
             folder_download_manager: Arc::clone(&state.folder_download_manager),
         }));
+
+        // 所有可失败的构建步骤已通过，再启动后台循环 / 持久化任务：
+        // 若 AppState::new 中途失败，不会遗留无主后台任务（宿主可在修复后重试 Core::start）。
+        // 🔥 待办文件补任务兜底循环：拿不到槽位而退回 pending_files 的文件，
+        //    在文件夹一个子任务都没在跑时没有任何事件驱动，靠这个循环兜住
+        state.folder_download_manager.start_pending_refill_loop();
+        {
+            let mut pm = state.persistence_manager.lock().await;
+            pm.start();
+        }
+        info!("持久化管理器已启动");
 
         Ok(state)
     }
@@ -1142,19 +1177,22 @@ impl AppState {
     /// （0 = 关闭），改配置无需重启。对每个已注册账号的 TransferManager 各跑一遍，
     /// 每个账号只列自己网盘、只删本实例命名空间里的孤立目录。
     fn start_orphan_temp_sweep_loop(&self) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        if STARTED.swap(true, Ordering::SeqCst) {
+        use std::sync::atomic::Ordering;
+        if self.orphan_sweep_started.swap(true, Ordering::SeqCst) {
             return;
         }
 
+        let shutdown = self.shutdown_token.clone();
         let transfer_managers = Arc::clone(&self.transfer_managers);
         let config = Arc::clone(&self.config);
-        tokio::spawn(async move {
+        self.spawn_background_task(async move {
             const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
             let mut last_run = tokio::time::Instant::now();
             loop {
-                tokio::time::sleep(CHECK_INTERVAL).await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(CHECK_INTERVAL) => {}
+                }
 
                 let hours = config
                     .read()
@@ -1213,9 +1251,8 @@ impl AppState {
     fn start_finished_task_reclaim_loop(&self) {
         use crate::common::reclaim_tracker::ReclaimTracker;
         use std::collections::HashMap;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        if STARTED.swap(true, Ordering::SeqCst) {
+        use std::sync::atomic::Ordering;
+        if self.reclaim_loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
 
@@ -1224,15 +1261,19 @@ impl AppState {
             crate::transfer::temp_cleanup::TERMINAL_GRACE_SECS as u64,
         );
 
+        let shutdown = self.shutdown_token.clone();
         let transfer_managers = Arc::clone(&self.transfer_managers);
         let download_managers = Arc::clone(&self.download_managers);
         let folder_download_manager = Arc::clone(&self.folder_download_manager);
-        tokio::spawn(async move {
+        self.spawn_background_task(async move {
             let mut transfer_trackers: HashMap<Uid, ReclaimTracker> = HashMap::new();
             let mut download_trackers: HashMap<Uid, ReclaimTracker> = HashMap::new();
             let mut folder_tracker = ReclaimTracker::new();
             loop {
-                tokio::time::sleep(CHECK_INTERVAL).await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(CHECK_INTERVAL) => {}
+                }
                 let now = std::time::Instant::now();
 
                 let tms: Vec<(Uid, Arc<TransferManager>)> = transfer_managers
@@ -1289,6 +1330,44 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// 登记由本实例生命周期管理的后台任务；`shutdown` 时统一等待/中止。
+    fn spawn_background_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.register_background_task(tokio::spawn(fut));
+    }
+
+    /// 登记一个已在运行的后台任务句柄（供 `core::runtime` 的 VIP ticker 等使用）。
+    pub(crate) fn register_background_task(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut guard = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(handle);
+    }
+
+    /// 等待已登记的后台任务退出；对不响应取消令牌的任务给 500ms 宽限后强制 abort，
+    /// 保证 `shutdown` 返回后旧 AppState 不再被后台任务保活。
+    async fn stop_background_tasks(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for mut handle in handles {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 
     /// 🔥 恢复持久化的任务
@@ -1642,6 +1721,7 @@ impl AppState {
                 .map(|e| Arc::clone(e.value()))
         };
         if let Some(manager_arc) = existing {
+            *self.autobackup_singleton.write().await = Some(Arc::clone(&manager_arc));
             info!(
                 "init_autobackup_manager: 已存在进程级单例，跳过重复初始化（仅补 active 注册位）"
             );
@@ -1761,6 +1841,8 @@ impl AppState {
                 }
 
                 let manager_arc = Arc::new(manager);
+                // 保存强引用：无活跃账号时池中没有注册位，shutdown 仍需关闭/释放该单例。
+                *self.autobackup_singleton.write().await = Some(Arc::clone(&manager_arc));
 
                 // 🔥 初始化全局轮询（使用配置文件中的触发配置）
                 manager_arc
@@ -3397,6 +3479,15 @@ impl AppState {
     pub async fn shutdown(&self) {
         info!("正在关闭应用状态...");
 
+        // 先取消本实例的周期后台任务（VIP ticker、孤儿清理、内存回收、pending-refill），
+        // 并等待它们退出：否则旧 AppState 会被循环/定时器一直保活，同进程重启后还会叠加。
+        self.shutdown_token.cancel();
+        self.folder_download_manager.stop_pending_refill_loop();
+        self.stop_background_tasks().await;
+        // 断开 ProxyFallbackManager 注入的 Arc<AppState> 强引用环，否则旧 AppState
+        // 永远无法释放（其内部 manager/SQLite 句柄也会一直占着旧 home）。
+        self.fallback_mgr.clear_updater().await;
+
         // 停止所有账号的离线下载监听服务
         for (uid, monitor) in self.iter_cloud_dl_monitors() {
             monitor.stop();
@@ -3422,6 +3513,31 @@ impl AppState {
             );
         }
 
+        // 停止自动备份管理器（watcher / poll scheduler / 聚合器 / 任务持久化）。
+        // 池中多个 uid 可能指向同一 Arc，按指针去重；无活跃账号时单例不在池中，
+        // 由 autobackup_singleton 持有。
+        {
+            let mut managers: Vec<Arc<AutoBackupManager>> = Vec::new();
+            for entry in self.autobackup_managers.iter() {
+                let mgr = Arc::clone(entry.value());
+                if !managers.iter().any(|m| Arc::ptr_eq(m, &mgr)) {
+                    managers.push(mgr);
+                }
+            }
+            let singleton = self.autobackup_singleton.read().await.clone();
+            if let Some(single) = singleton.as_ref() {
+                if !managers.iter().any(|m| Arc::ptr_eq(m, single)) {
+                    managers.push(Arc::clone(single));
+                }
+            }
+            for mgr in managers {
+                let _ = mgr.shutdown().await;
+                info!("自动备份管理器已停止");
+            }
+            self.autobackup_managers.clear();
+            *self.autobackup_singleton.write().await = None;
+        }
+
         // 停止内存监控器
         self.memory_monitor.stop();
         info!("内存监控器已停止");
@@ -3432,6 +3548,9 @@ impl AppState {
             info!("分享同步管理器已停止");
         }
 
+        // 停止 WebSocket 批量发送器（原先只在 Tokio runtime 丢弃时被动停止）。
+        self.ws_manager.stop_batch_sender();
+
         // 文件夹快照有节流落盘，退出前把被节流挡下的欠账写掉，
         // 否则最后几秒完成的文件会在重启后从文件夹计数里消失
         self.folder_download_manager.flush_dirty_folders(true).await;
@@ -3440,6 +3559,11 @@ impl AppState {
         // 关闭持久化管理器
         let mut pm = self.persistence_manager.lock().await;
         pm.shutdown().await;
+
+        // 清空进程级全局状态中指向旧 AppState / 旧临时命名空间的引用，
+        // 避免旧 Core 被全局单例保活，也让下一次 Core::start 从干净状态开始。
+        crate::notification::reset();
+        crate::transfer::temp_cleanup::reset_instance_state();
 
         info!("应用状态已安全关闭");
     }

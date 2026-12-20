@@ -1,6 +1,9 @@
 // Baidu Netdisk Rust Library
 // 百度网盘 Rust 客户端核心库
 
+// 传输无关的应用 Core 层（用例编排、错误模型、事件总线、生命周期）
+pub mod core;
+
 // 认证模块
 pub mod auth;
 

@@ -205,14 +205,31 @@ pub struct LogGuard {
     _file_guard: Option<WorkerGuard>,
 }
 
-/// 初始化日志系统
+/// 初始化日志系统。
 ///
-/// # Arguments
-/// * `config` - 日志配置
-///
-/// # Returns
-/// * `LogGuard` - 日志守卫，需要保持存活直到程序结束
+/// 全局 tracing subscriber 一个进程只能安装一次：首次调用完成安装并返回需要保活的
+/// `LogGuard`；之后重复调用（宿主重复初始化 / 同进程多次启动 Core）直接跳过并返回
+/// 空守卫，不再 panic，已安装的 subscriber 继续工作。
 pub fn init_logging(config: &LogConfig) -> LogGuard {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    if INIT.is_completed() {
+        tracing::info!("日志系统已初始化，跳过重复初始化");
+        return LogGuard { _file_guard: None };
+    }
+    let mut file_guard_slot: Option<WorkerGuard> = None;
+    INIT.call_once(|| {
+        file_guard_slot = init_logging_once(config);
+    });
+    LogGuard {
+        _file_guard: file_guard_slot,
+    }
+}
+
+/// 安装全局 tracing subscriber（仅由 [`init_logging`] 的 `Once` 调用一次）。
+///
+/// 返回的 `WorkerGuard` 需要由调用方的 `LogGuard` 保活。若宿主已自行安装了全局
+/// subscriber（`try_init` 失败），不 panic，退化为使用宿主已有的订阅器。
+fn init_logging_once(config: &LogConfig) -> Option<WorkerGuard> {
     // 创建环境过滤器
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&config.level));
@@ -229,12 +246,15 @@ pub fn init_logging(config: &LogConfig) -> LogGuard {
         if let Err(e) = fs::create_dir_all(&config.log_dir) {
             eprintln!("创建日志目录失败: {:?}, 错误: {}", config.log_dir, e);
             // 回退到只使用控制台输出
-            tracing_subscriber::registry()
+            if let Err(e) = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(console_layer)
-                .init();
+                .try_init()
+            {
+                eprintln!("安装全局日志订阅器失败（可能宿主已初始化日志）: {e}");
+            }
 
-            return LogGuard { _file_guard: None };
+            return None;
         }
 
         // 创建自定义日志文件管理器
@@ -246,11 +266,14 @@ pub fn init_logging(config: &LogConfig) -> LogGuard {
             Ok(manager) => manager,
             Err(e) => {
                 eprintln!("创建日志文件管理器失败: {}, 回退到仅控制台输出", e);
-                tracing_subscriber::registry()
+                if let Err(e) = tracing_subscriber::registry()
                     .with(env_filter)
                     .with(console_layer)
-                    .init();
-                return LogGuard { _file_guard: None };
+                    .try_init()
+                {
+                    eprintln!("安装全局日志订阅器失败（可能宿主已初始化日志）: {e}");
+                }
+                return None;
             }
         };
 
@@ -266,11 +289,16 @@ pub fn init_logging(config: &LogConfig) -> LogGuard {
             .with_writer(non_blocking);
 
         // 初始化订阅器
-        tracing_subscriber::registry()
+        if let Err(e) = tracing_subscriber::registry()
             .with(env_filter)
             .with(console_layer)
             .with(file_layer)
-            .init();
+            .try_init()
+        {
+            // `file_guard` 在此随作用域 drop，后台写线程冲刷后退出。
+            eprintln!("安装全局日志订阅器失败（可能宿主已初始化日志）: {e}");
+            return None;
+        }
 
         info!(
             "日志系统初始化完成: 目录={:?}, 保留天数={}, 级别={}, 单文件最大={:.1}MB",
@@ -280,19 +308,21 @@ pub fn init_logging(config: &LogConfig) -> LogGuard {
         // 启动过期日志清理
         cleanup_old_logs(&config.log_dir, config.retention_days);
 
-        LogGuard {
-            _file_guard: Some(file_guard),
-        }
+        Some(file_guard)
     } else {
         // 只使用控制台输出
-        tracing_subscriber::registry()
+        if let Err(e) = tracing_subscriber::registry()
             .with(env_filter)
             .with(console_layer)
-            .init();
+            .try_init()
+        {
+            eprintln!("安装全局日志订阅器失败（可能宿主已初始化日志）: {e}");
+            return None;
+        }
 
         info!("日志系统初始化完成（仅控制台输出）");
 
-        LogGuard { _file_guard: None }
+        None
     }
 }
 

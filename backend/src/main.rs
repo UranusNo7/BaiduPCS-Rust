@@ -4,12 +4,11 @@ use axum::{
     Json, Router,
 };
 use baidu_netdisk_rust::{
-    common::proxy_fallback::ProxyHotUpdater,
+    core::{Core, CoreInitOptions},
     config::LogConfig,
     logging,
     server::{self, handlers, websocket},
     web_auth::{self, WebAuthState},
-    AppState,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -104,72 +103,6 @@ async fn load_log_config() -> LogConfig {
 
     // 返回默认配置
     LogConfig::default()
-}
-
-/// 检查下载目录是否可访问和可读写
-///
-/// 若目录不存在则尝试创建；若无权限则打印说明日志，延迟 30 秒后退出服务。
-async fn ensure_download_dir_accessible(download_dir: &std::path::Path) {
-    // 目录不存在时先尝试创建
-    if !download_dir.exists() {
-        match std::fs::create_dir_all(download_dir) {
-            Ok(_) => {
-                info!("✓ 下载目录已创建: {:?}", download_dir);
-                return;
-            }
-            Err(e) => {
-                info!(
-                    "\n========================================\n\
-                     [启动失败] 无法创建下载目录\n\
-                     目录路径: {:?}\n\
-                     错误原因: {}\n\
-                     \n\
-                     请前往配置文件 config/app.toml\n\
-                     将 [download] 下的 download_dir 修改为\n\
-                     一个存在且具有读写权限的目录路径。\n\
-                     \n\
-                     Windows 示例: download_dir = \"D:\\\\Downloads\"\n\
-                     Linux/macOS 示例: download_dir = \"/home/user/downloads\"\n\
-                     \n\
-                     服务将在 30 秒后自动退出...\n\
-                     ========================================",
-                    download_dir, e
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                std::process::exit(1);
-            }
-        }
-    }
-
-    // 目录存在，验证读写权限（写入测试文件）
-    let test_file = download_dir.join(".baidu_write_test");
-    match std::fs::write(&test_file, b"permission_test") {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&test_file);
-            info!("✓ 下载目录权限验证通过: {:?}", download_dir);
-        }
-        Err(e) => {
-            info!(
-                "\n========================================\n\
-                 [启动失败] 下载目录没有访问或读写权限\n\
-                 目录路径: {:?}\n\
-                 错误原因: {}\n\
-                 \n\
-                 请前往配置文件 config/app.toml\n\
-                 将 [download] 下的 download_dir 修改为\n\
-                 一个存在且具有读写权限的目录路径。\n\
-                 \n\
-                 Windows 示例: download_dir = \"D:\\\\Downloads\"\n\
-                 Linux/macOS 示例: download_dir = \"/home/user/downloads\"\n\
-                 \n\
-                 服务将在 30 秒后自动退出...\n\
-                 ========================================",
-                download_dir, e
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            std::process::exit(1);
-        }
-    }
 }
 
 /// 初始化 Web 认证状态
@@ -268,62 +201,11 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
 
-    // 创建应用状态
-    let app_state = AppState::new().await?;
-
-    // 检查下载目录访问权限
-    {
-        let config = app_state.config.read().await;
-        let download_dir = config.download.download_dir.clone();
-        drop(config);
-        ensure_download_dir_accessible(&download_dir).await;
-    }
-    // 注入热更新执行器到代理回退管理器（使回退触发时能自动执行热更新和启动探测任务）
-    app_state
-        .fallback_mgr
-        .set_updater(Arc::new(app_state.clone()) as Arc<dyn ProxyHotUpdater>)
-        .await;
-
-    // 启动时探测代理连通性，失败则立即回退直连
-    // 必须在 load_initial_session 之前执行，否则预热和 BDUSS 验证会走死代理
-    {
-        let cfg = app_state.config.read().await;
-        let proxy = &cfg.network.proxy;
-        if proxy.proxy_type != baidu_netdisk_rust::common::ProxyType::None {
-            let proxy_clone = proxy.clone();
-            let allow_fallback = proxy.allow_fallback;
-            drop(cfg);
-
-            // 🔥 先保存用户代理配置（供探测任务恢复时使用）
-            app_state
-                .fallback_mgr
-                .set_user_proxy_config(Some(proxy_clone.clone()))
-                .await;
-
-            match baidu_netdisk_rust::common::probe_proxy(&proxy_clone).await {
-                Ok(()) => {
-                    info!("✓ 启动代理探测成功");
-                    app_state
-                        .fallback_mgr
-                        .set_runtime_status(baidu_netdisk_rust::common::ProxyRuntimeStatus::Normal)
-                        .await;
-                }
-                Err(e) => {
-                    tracing::warn!("✗ 启动代理探测失败: {}，触发回退", e);
-                    if allow_fallback {
-                        app_state.fallback_mgr.execute_fallback().await;
-                    } else {
-                        app_state
-                            .fallback_mgr
-                            .set_runtime_status(
-                                baidu_netdisk_rust::common::ProxyRuntimeStatus::FallenBackToDirect,
-                            )
-                            .await;
-                    }
-                }
-            }
-        }
-    }
+    // 创建并启动 Core（AppState 初始化、下载目录检查、代理探测、会话加载、
+    // 不活跃账号预热、会员等级刷新）。HTTP 入口不显式注入 home_dir，沿用旧行为：
+    // 以进程当前工作目录作为数据根目录，保持 Docker/NAS/命令行部署兼容。
+    let core = Core::start(CoreInitOptions::default()).await?;
+    let app_state = core.state().clone();
 
     // 获取配置
     let config = app_state.config.read().await.clone();
@@ -794,28 +676,6 @@ async fn main() -> anyhow::Result<()> {
         })
     }
 
-    // 🔥 先加载会话和初始化所有管理器，确保前端访问时一切就绪
-    app_state.load_initial_session().await?;
-    info!("应用状态初始化完成");
-
-    // 多账号 ClientPool 预热（非活跃账号 Semaphore=3 + 2s 错峰）
-    // 活跃账号客户端已在 load_initial_session 中注入；本步为非活跃账号补齐
-    if let Err(e) = app_state.preheat_inactive_clients().await {
-        tracing::warn!("ClientPool 预热出现非致命错误: {}", e);
-    }
-
-    // 会员成长等级刷新：启动后一次，之后每 6 小时一次
-    {
-        let state = app_state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
-            loop {
-                ticker.tick().await;
-                state.refresh_vip_levels().await;
-            }
-        });
-    }
-
     // 构建完整应用
     let app = Router::new()
         .nest("/api/v1", api_routes)
@@ -855,8 +715,10 @@ async fn main() -> anyhow::Result<()> {
     // 🔥 优雅关闭
     info!("正在关闭 Web 认证清理任务...");
     web_auth_state.stop_cleanup_tasks().await;
-    info!("正在关闭持久化管理器...");
-    app_state.shutdown().await;
+    info!("正在关闭 Core 与持久化管理器...");
+    if let Err(e) = core.shutdown().await {
+        tracing::warn!("关闭 Core 时出现错误: {}", e);
+    }
     info!("应用已安全退出");
 
     Ok(())

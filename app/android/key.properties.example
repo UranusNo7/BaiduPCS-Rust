@@ -1,0 +1,10 @@
+# Copy to android/key.properties (gitignored) and fill in your own upload key.
+# Generate a keystore outside the repository, e.g.:
+#   keytool -genkeypair -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 \
+#     -validity 10000 -alias upload
+# Keep the keystore and passwords in a password manager / CI secret store; never commit them.
+storePassword=YOUR_STORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=upload
+# Absolute path, or a path relative to app/android/app (Gradle project dir).
+storeFile=/absolute/path/to/upload-keystore.jks

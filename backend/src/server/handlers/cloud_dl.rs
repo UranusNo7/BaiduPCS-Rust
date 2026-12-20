@@ -1,18 +1,32 @@
-//! 离线下载（Cloud Download）API Handler
+//! 离线下载 HTTP 适配器（薄层）。
 //!
-//! 本模块提供离线下载功能的 HTTP API 接口，包括：
-//! - 添加离线下载任务
-//! - 查询任务列表
-//! - 查询单个任务详情
-//! - 取消任务
-//! - 删除任务
-//! - 清空任务记录
-//! - 手动刷新任务列表
+//! 业务编排全部在 [`crate::core::cloud_dl`]；本文件只保留：
+//! Axum 参数提取 → 调用 Core 用例 → 把结果 / `CoreError` 映射回旧契约。
+//!
+//! 旧契约注意：7 个离线下载路由的**所有**响应（成功、参数校验失败、未登录、任务不存在、
+//! 上游失败）都是 HTTP 200 + `ApiResponse { code, message, data? }`：
+//! - `InvalidArgument` → `code=400`（仅跨账号创建被拒绝）
+//! - `NotAuthenticated` → `code=401`（未登录 / 客户端未初始化）
+//! - `NotFound` → `code=404`（仅查询任务为空：“任务不存在”）
+//! - `Internal` → `code=500`（客户端构造失败、上游失败、自动下载监控初始化失败的半成功错误）
+//!
+//! `message` 直接沿用 `CoreError.message`（Core 已生成与旧 handler 完全一致的文案），
+//! `data` 保持旧形状（`{task_id}` / `{tasks}` / `{total}` / `{success}` / 任务对象）。
+//!
+//! 旧公开路径兼容：请求/响应 DTO 现定义在 Core，这里按原名称 re-export，
+//! `handlers::cloud_dl::*` 的旧调用方无需改动。
+//!
+//! 路由：
+//! - `POST   /api/v1/cloud-dl/tasks`
+//! - `GET    /api/v1/cloud-dl/tasks`
+//! - `DELETE /api/v1/cloud-dl/tasks/clear`
+//! - `POST   /api/v1/cloud-dl/tasks/refresh`
+//! - `GET    /api/v1/cloud-dl/tasks/:task_id`
+//! - `DELETE /api/v1/cloud-dl/tasks/:task_id`
+//! - `POST   /api/v1/cloud-dl/tasks/:task_id/cancel`
 
-use crate::netdisk::cloud_dl::{
-    AddTaskRequest, AddTaskResponse, AutoDownloadConfig, ClearTasksResponse, CloudDlTaskInfo,
-    OperationResponse, TaskListResponse,
-};
+use crate::core::cloud_dl as cloud_dl_core;
+use crate::core::{CoreError, CoreErrorCode};
 use crate::server::handlers::ApiResponse;
 use crate::server::AppState;
 use axum::{
@@ -20,7 +34,27 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use tracing::{error, info};
+
+/// 旧 HTTP 线缆 DTO 现定义在 Core；保留 `handlers::cloud_dl::*` 下的同名可解析路径。
+pub use crate::core::cloud_dl::{
+    AddTaskRequest, AddTaskResponse, ClearTasksResponse, CloudDlTaskInfo, OperationResponse,
+    TaskListResponse,
+};
+
+/// Core 错误 → 旧 HTTP 200 `ApiResponse::error(code, message)`。
+///
+/// 离线下载域历史上没有裸 `StatusCode` 错误分支；业务码仅 400/401/404/500。
+/// `SessionExpired` 等本域当前不产生的类别按旧口径兜底为 500（`ReadonlyMode` 由 Axum
+/// 只读中间件先行拦截 503）。
+fn core_error_to_response<T>(err: CoreError) -> Json<ApiResponse<T>> {
+    let code = match err.code {
+        CoreErrorCode::InvalidArgument => 400,
+        CoreErrorCode::NotAuthenticated => 401,
+        CoreErrorCode::NotFound => 404,
+        _ => 500,
+    };
+    Json(ApiResponse::error(code, err.message))
+}
 
 // =====================================================
 // 添加任务
@@ -29,155 +63,13 @@ use tracing::{error, info};
 /// 添加离线下载任务
 ///
 /// POST /api/v1/cloud-dl/tasks
-///
-/// # 请求体
-/// ```json
-/// {
-///     "source_url": "http://example.com/file.zip",
-///     "save_path": "/downloads",
-///     "auto_download": true,
-///     "local_download_path": "/local/downloads",
-///     "ask_download_path": false
-/// }
-/// ```
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "task_id": 123456789
-///     }
-/// }
-/// ```
 pub async fn add_task(
     State(state): State<AppState>,
     Json(req): Json<AddTaskRequest>,
 ) -> Result<Json<ApiResponse<AddTaskResponse>>, StatusCode> {
-    info!(
-        "API: 添加离线下载任务 source_url={}, save_path={}, auto_download={}, local_download_path={:?}, ask_download_path={}, uid={:?}",
-        req.source_url, req.save_path, req.auto_download, req.local_download_path, req.ask_download_path, req.uid
-    );
-
-    // 🔥 离线下载只允许在当前 active 账号下创建。
-    // 离线下载是百度云端任务（非本地任务），跨账号创建会导致：
-    //   - 创建后无法在创建账号下查询/取消（list/cancel/delete 走 active 路由）
-    //   - 安全风险：账号 A 用户可向账号 B 注入云端任务
-    // 因此强制：effective_uid = active_uid；前端显式传 owner_uid 时必须等于 active，否则 400。
-    let active_uid = match *state.active_uid.read().await {
-        Some(uid) => uid,
-        None => {
-            error!("add_task: 未登录");
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    if let Some(uid_raw) = req.uid {
-        if uid_raw != active_uid.raw() {
-            error!(
-                "add_task: 拒绝跨账号创建离线任务 (req.uid={}, active_uid={})",
-                uid_raw,
-                active_uid.raw()
-            );
-            return Ok(Json(ApiResponse::error(
-                400,
-                format!(
-                    "离线下载只能在当前账号下创建 (当前账号 uid={}, 请求 uid={})",
-                    active_uid.raw(),
-                    uid_raw
-                ),
-            )));
-        }
-    }
-
-    let effective_uid = active_uid;
-
-    // 多账号路由：按 effective_uid 取客户端（懒加载兜底）
-    if let Err(e) = state.ensure_client_for_uid(effective_uid).await {
-        error!("add_task: 懒加载 client 失败: uid={}, err={:?}", effective_uid.raw(), e);
-        return Ok(Json(ApiResponse::error(
-            500,
-            format!("无法构造目标账号客户端: {}", e),
-        )));
-    }
-    let client = match state.client_pool.read().await.get_client(effective_uid) {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 添加任务
-    match client.cloud_dl_add_task(&req.source_url, &req.save_path).await {
-        Ok(task_id) => {
-            info!("添加离线下载任务成功: task_id={}, owner_uid={}", task_id, effective_uid.raw());
-
-            // 如果启用了自动下载，注册自动下载配置到监听服务
-            if req.auto_download {
-                let auto_config = AutoDownloadConfig::enabled(
-                    task_id,
-                    req.local_download_path.clone(),
-                    req.ask_download_path,
-                );
-
-                // 获取离线下载监听服务并注册配置（按 effective_uid 路由，覆盖 active 同款语义）。
-                //
-                // 当 monitor 不存在时（新账号刚切换、还没订阅
-                // CloudDL 等场景），先 lazy init 兜底再注册；如果初始化后仍然拿不到
-                // monitor → 返回 500，避免静默丢配置。
-                let monitor = match state.cloud_dl_monitor_for(effective_uid) {
-                    Some(m) => Some(m),
-                    None => {
-                        info!(
-                            "add_task: cloud_dl_monitor uid={} 不存在，先 lazy init 兜底再注册自动下载配置",
-                            effective_uid.raw()
-                        );
-                        state.init_cloud_dl_monitor_for(effective_uid).await;
-                        state.cloud_dl_monitor_for(effective_uid)
-                    }
-                };
-
-                match monitor {
-                    Some(monitor) => {
-                        monitor.register_auto_download(task_id, auto_config).await;
-                        info!(
-                            "已注册自动下载配置: task_id={}, local_path={:?}, ask_each_time={}, uid={}",
-                            task_id, req.local_download_path, req.ask_download_path, effective_uid.raw()
-                        );
-                    }
-                    None => {
-                        error!(
-                            "add_task: 无法初始化离线下载监控 uid={}，自动下载配置丢失 (task_id={})",
-                            effective_uid.raw(),
-                            task_id
-                        );
-                        return Ok(Json(ApiResponse::error(
-                            500,
-                            format!(
-                                "离线下载任务创建成功 (task_id={})，但自动下载监控初始化失败，请稍后重试自动下载注册",
-                                task_id
-                            ),
-                        )));
-                    }
-                }
-            }
-
-            Ok(Json(ApiResponse::success(AddTaskResponse { task_id })))
-        }
-        Err(e) => {
-            error!("添加离线下载任务失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("添加离线下载任务失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::add_task(&state, req).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -188,63 +80,12 @@ pub async fn add_task(
 /// 获取离线下载任务列表
 ///
 /// GET /api/v1/cloud-dl/tasks
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "tasks": [...]
-///     }
-/// }
-/// ```
 pub async fn list_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<TaskListResponse>>, StatusCode> {
-    info!("API: 获取离线下载任务列表");
-
-    // 多账号路由：按 active_uid 取客户端
-    let active_uid = match *state.active_uid.read().await {
-        Some(uid) => uid,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-    let client = match state.client_pool.read().await.get_client(active_uid) {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 获取任务列表
-    match client.cloud_dl_list_task().await {
-        Ok(mut tasks) => {
-            // 🔥 在响应前 stamp
-            // 当前 active_uid。**仅作为内部事件路由 / 跨账号防御 / 兼容字段**——
-            // CloudDl 已收紧为 active-only，前端
-            // CloudDlView 不再渲染 AccountBadge / 账号列。后续实现者**不**应基于
-            // 此字段恢复账号 UI。百度 API 原始响应不带此字段，stamp 为 active 即可。
-            for task in &mut tasks {
-                task.owner_uid = Some(active_uid.raw());
-            }
-            info!("获取离线下载任务列表成功: {} 个任务 (uid={})", tasks.len(), active_uid.raw());
-            Ok(Json(ApiResponse::success(TaskListResponse { tasks })))
-        }
-        Err(e) => {
-            error!("获取离线下载任务列表失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("获取离线下载任务列表失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::list_tasks(&state).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -255,63 +96,13 @@ pub async fn list_tasks(
 /// 查询单个离线下载任务详情
 ///
 /// GET /api/v1/cloud-dl/tasks/:task_id
-///
-/// # 路径参数
-/// - `task_id`: 任务 ID
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": { ... }
-/// }
-/// ```
 pub async fn query_task(
     State(state): State<AppState>,
     Path(task_id): Path<i64>,
 ) -> Result<Json<ApiResponse<CloudDlTaskInfo>>, StatusCode> {
-    info!("API: 查询离线下载任务详情 task_id={}", task_id);
-
-    // 多账号路由：按 active_uid 取客户端
-    let active_uid = match *state.active_uid.read().await {
-        Some(uid) => uid,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-    let client = match state.client_pool.read().await.get_client(active_uid) {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 查询任务详情
-    match client.cloud_dl_query_task(&[task_id]).await {
-        Ok(tasks) => {
-            if let Some(mut task) = tasks.into_iter().next() {
-                // 🔥 stamp active_uid（同 list_tasks）
-                task.owner_uid = Some(active_uid.raw());
-                info!("查询离线下载任务详情成功: task_id={} (uid={})", task_id, active_uid.raw());
-                Ok(Json(ApiResponse::success(task)))
-            } else {
-                Ok(Json(ApiResponse::error(404, "任务不存在".to_string())))
-            }
-        }
-        Err(e) => {
-            error!("查询离线下载任务详情失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("查询离线下载任务详情失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::query_task(&state, task_id).await {
+        Ok(task) => Ok(Json(ApiResponse::success(task))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -322,50 +113,13 @@ pub async fn query_task(
 /// 取消离线下载任务
 ///
 /// POST /api/v1/cloud-dl/tasks/:task_id/cancel
-///
-/// # 路径参数
-/// - `task_id`: 任务 ID
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "success": true
-///     }
-/// }
-/// ```
 pub async fn cancel_task(
     State(state): State<AppState>,
     Path(task_id): Path<i64>,
 ) -> Result<Json<ApiResponse<OperationResponse>>, StatusCode> {
-    info!("API: 取消离线下载任务 task_id={}", task_id);
-
-    // 多账号路由：按 active_uid 取客户端
-    let client = match state.active_client().await {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 取消任务
-    match client.cloud_dl_cancel_task(task_id).await {
-        Ok(()) => {
-            info!("取消离线下载任务成功: task_id={}", task_id);
-            Ok(Json(ApiResponse::success(OperationResponse::success())))
-        }
-        Err(e) => {
-            error!("取消离线下载任务失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("取消离线下载任务失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::cancel_task(&state, task_id).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -376,50 +130,13 @@ pub async fn cancel_task(
 /// 删除离线下载任务
 ///
 /// DELETE /api/v1/cloud-dl/tasks/:task_id
-///
-/// # 路径参数
-/// - `task_id`: 任务 ID
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "success": true
-///     }
-/// }
-/// ```
 pub async fn delete_task(
     State(state): State<AppState>,
     Path(task_id): Path<i64>,
 ) -> Result<Json<ApiResponse<OperationResponse>>, StatusCode> {
-    info!("API: 删除离线下载任务 task_id={}", task_id);
-
-    // 多账号路由：按 active_uid 取客户端
-    let client = match state.active_client().await {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 删除任务
-    match client.cloud_dl_delete_task(task_id).await {
-        Ok(()) => {
-            info!("删除离线下载任务成功: task_id={}", task_id);
-            Ok(Json(ApiResponse::success(OperationResponse::success())))
-        }
-        Err(e) => {
-            error!("删除离线下载任务失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("删除离线下载任务失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::delete_task(&state, task_id).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -430,46 +147,12 @@ pub async fn delete_task(
 /// 清空离线下载任务记录
 ///
 /// DELETE /api/v1/cloud-dl/tasks/clear
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "total": 5
-///     }
-/// }
-/// ```
 pub async fn clear_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<ClearTasksResponse>>, StatusCode> {
-    info!("API: 清空离线下载任务记录");
-
-    // 多账号路由：按 active_uid 取客户端
-    let client = match state.active_client().await {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-
-    // 调用 API 清空任务
-    match client.cloud_dl_clear_task().await {
-        Ok(total) => {
-            info!("清空离线下载任务记录成功: total={}", total);
-            Ok(Json(ApiResponse::success(ClearTasksResponse { total })))
-        }
-        Err(e) => {
-            error!("清空离线下载任务记录失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("清空离线下载任务记录失败: {}", e),
-            )))
-        }
+    match cloud_dl_core::clear_tasks(&state).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -480,65 +163,112 @@ pub async fn clear_tasks(
 /// 手动刷新离线下载任务列表
 ///
 /// POST /api/v1/cloud-dl/tasks/refresh
-///
-/// 触发后台监听服务立即刷新任务列表，并通过 WebSocket 推送更新。
-///
-/// # 响应
-/// ```json
-/// {
-///     "code": 0,
-///     "message": "Success",
-///     "data": {
-///         "tasks": [...]
-///     }
-/// }
-/// ```
 pub async fn refresh_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<TaskListResponse>>, StatusCode> {
-    info!("API: 手动刷新离线下载任务列表");
+    match cloud_dl_core::refresh_tasks(&state).await {
+        Ok(response) => Ok(Json(ApiResponse::success(response))),
+        Err(err) => Ok(core_error_to_response(err)),
+    }
+}
 
-    // 多账号路由：按 active_uid 取客户端
-    let active_uid = match *state.active_uid.read().await {
-        Some(uid) => uid,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
-    let client = match state.client_pool.read().await.get_client(active_uid) {
-        Some(c) => c,
-        None => {
-            return Ok(Json(ApiResponse::error(
-                401,
-                "未登录或客户端未初始化".to_string(),
-            )));
-        }
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::handlers::auth::ApiResponse as WireApiResponse;
 
-    // 直接调用 API 获取最新任务列表
-    // 注意：后续可以集成 CloudDlMonitor 的 trigger_refresh 方法
-    match client.cloud_dl_list_task().await {
-        Ok(mut tasks) => {
-            // 🔥 stamp active_uid（同 list_tasks）
-            for task in &mut tasks {
-                task.owner_uid = Some(active_uid.raw());
-            }
-            info!(
-                "手动刷新离线下载任务列表成功: {} 个任务 (uid={})",
-                tasks.len(),
-                active_uid.raw()
-            );
-            Ok(Json(ApiResponse::success(TaskListResponse { tasks })))
+    /// 旧契约映射：Core 错误类别 → 旧 `ApiResponse.code`（HTTP 始终 200）。
+    #[test]
+    fn core_error_maps_to_legacy_business_codes() {
+        let cases = [
+            (CoreError::invalid_argument("x"), 400),
+            (CoreError::not_authenticated("x"), 401),
+            (CoreError::not_found("x"), 404),
+            (CoreError::internal("x"), 500),
+            (CoreError::session_expired("x"), 500),
+            (CoreError::account_unavailable(), 500),
+            (CoreError::conflict("x"), 500),
+            (CoreError::readonly_mode(), 500),
+        ];
+        for (err, expected) in cases {
+            let Json(resp) = core_error_to_response::<AddTaskResponse>(err.clone());
+            assert_eq!(resp.code, expected, "err={err:?}");
+            assert_eq!(resp.message, err.message, "message 应逐字沿用 Core 文案");
+            assert!(resp.data.is_none());
         }
-        Err(e) => {
-            error!("手动刷新离线下载任务列表失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("手动刷新离线下载任务列表失败: {}", e),
-            )))
-        }
+    }
+
+    /// 旧 401 / 400 / 404 / 半成功 500 的精确文案与 `data` 省略形状。
+    #[test]
+    fn legacy_error_responses_keep_exact_message_and_omit_data() {
+        let Json(resp) = core_error_to_response::<AddTaskResponse>(CoreError::not_authenticated(
+            cloud_dl_core::NOT_LOGGED_IN_MESSAGE,
+        ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["code"], 401);
+        assert_eq!(json["message"], "未登录或客户端未初始化");
+        assert!(json.get("data").is_none());
+
+        let Json(resp) = core_error_to_response::<OperationResponse>(CoreError::invalid_argument(
+            "离线下载只能在当前账号下创建 (当前账号 uid=1, 请求 uid=2)",
+        ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["code"], 400);
+        assert_eq!(
+            json["message"],
+            "离线下载只能在当前账号下创建 (当前账号 uid=1, 请求 uid=2)"
+        );
+        assert!(json.get("data").is_none());
+
+        let Json(resp) =
+            core_error_to_response::<CloudDlTaskInfo>(CoreError::not_found("任务不存在"));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["code"], 404);
+        assert_eq!(json["message"], "任务不存在");
+        assert!(json.get("data").is_none());
+
+        let Json(resp) = core_error_to_response::<AddTaskResponse>(CoreError::internal(
+            "离线下载任务创建成功 (task_id=9)，但自动下载监控初始化失败，请稍后重试自动下载注册",
+        ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["code"], 500);
+        assert_eq!(
+            json["message"],
+            "离线下载任务创建成功 (task_id=9)，但自动下载监控初始化失败，请稍后重试自动下载注册"
+        );
+        assert!(json.get("data").is_none());
+    }
+
+    /// 成功响应与旧 `ApiResponse::success` 完全一致：`code=0`、`message="Success"`、带 data。
+    #[test]
+    fn success_responses_keep_legacy_api_response_shape() {
+        let wire: WireApiResponse<AddTaskResponse> =
+            ApiResponse::success(AddTaskResponse { task_id: 7 });
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "code": 0,
+                "message": "Success",
+                "data": { "task_id": 7 }
+            })
+        );
+
+        let wire: WireApiResponse<OperationResponse> =
+            ApiResponse::success(OperationResponse::success());
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "code": 0,
+                "message": "Success",
+                "data": { "success": true }
+            })
+        );
+
+        let wire: WireApiResponse<ClearTasksResponse> =
+            ApiResponse::success(ClearTasksResponse { total: 3 });
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(json["data"], serde_json::json!({ "total": 3 }));
     }
 }

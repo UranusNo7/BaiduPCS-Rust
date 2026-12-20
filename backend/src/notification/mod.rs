@@ -257,6 +257,21 @@ pub fn set_task_event_inspector(inspector: Arc<dyn TaskEventInspector>) {
     *NOTIFIER.inspector.write() = Some(inspector);
 }
 
+/// Core 关闭时清空全局通知器（幂等）。
+///
+/// `NOTIFIER` 是进程级 `LazyLock` 单例，但进程内同时只允许一个活跃 Core。关闭时
+/// 必须丢掉 inspector（它持有旧 `AppState` 的 manager 池 Arc）、配置与去重/预登记表，
+/// 否则旧 Core 会被全局单例永久保活、通知配置串到下一次启动。下一次
+/// `AppState::new` 会重新 `apply_config` 并注册新的 inspector。
+pub fn reset() {
+    let n = &*NOTIFIER;
+    *n.inspector.write() = None;
+    *n.config.write() = Arc::new(NotificationConfig::default());
+    n.active.store(false, Ordering::Release);
+    n.recent.lock().clear();
+    n.pending.lock().clear();
+}
+
 /// 通知是否整体生效（总开关 + 至少一个渠道）；发布方据此决定要不要准备上下文
 pub fn is_active() -> bool {
     NOTIFIER.active.load(Ordering::Acquire)

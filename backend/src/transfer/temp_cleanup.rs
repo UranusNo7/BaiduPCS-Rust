@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use tracing::{info, warn};
 
@@ -40,7 +40,14 @@ pub const MANUAL_MIN_DIR_AGE_SECS: i64 = 10 * 60;
 /// 用于挡住「状态刚落终态、后续动作（如重试下载）尚未登记」的过渡窗口。
 pub const TERMINAL_GRACE_SECS: i64 = 3600;
 
-static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+/// 当前活跃 Core 的实例 id。
+///
+/// 同一进程会 `Core::start → shutdown → Core::start` 多次：每次启动都必须按本次
+/// `config_dir` 重新读取/生成，并在 shutdown 时清空；不能像 `OnceLock` 那样把
+/// 第一个 home 的实例 id 永久固化（否则新 home 的临时目录会落到旧命名空间）。
+static INSTANCE_ID: RwLock<Option<String>> = RwLock::new(None);
+/// 当前活跃 Core 的任务恢复是否已完成；每次 `init_instance_id` 复位，避免上一实例的
+/// “已完成”状态泄漏到尚未恢复完的新实例。
 static RECOVERY_DONE: AtomicBool = AtomicBool::new(false);
 
 const INSTANCE_ID_FILE: &str = "instance_id";
@@ -58,10 +65,11 @@ fn is_valid_instance_id(s: &str) -> bool {
 ///
 /// 写入失败时不启用命名空间（返回 None），新任务退回平铺布局：若每次重启都换一个
 /// 新 id，上一个命名空间里的残留会变成「其他实例」目录，自动清理永远碰不到它。
-pub fn init_instance_id(config_dir: &Path) -> Option<&'static str> {
-    if let Some(id) = INSTANCE_ID.get() {
-        return Some(id.as_str());
-    }
+pub fn init_instance_id(config_dir: &Path) -> Option<String> {
+    let mut cached = INSTANCE_ID.write().unwrap_or_else(|e| e.into_inner());
+    // 复位上一个 Core 实例的状态：新实例必须从自己的 config_dir 重新初始化。
+    *cached = None;
+    RECOVERY_DONE.store(false, Ordering::SeqCst);
 
     let file = config_dir.join(INSTANCE_ID_FILE);
     let existing = std::fs::read_to_string(&file)
@@ -87,13 +95,26 @@ pub fn init_instance_id(config_dir: &Path) -> Option<&'static str> {
         }
     };
 
-    let _ = INSTANCE_ID.set(id);
-    INSTANCE_ID.get().map(|s| s.as_str())
+    *cached = Some(id.clone());
+    Some(id)
 }
 
 /// 本实例的命名空间目录名（`inst-{id}`）；实例 id 不可用时为 None
 pub fn own_namespace() -> Option<String> {
-    INSTANCE_ID.get().map(|id| format!("{}{}", NAMESPACE_PREFIX, id))
+    INSTANCE_ID
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .map(|id| format!("{}{}", NAMESPACE_PREFIX, id))
+}
+
+/// 清空本进程的实例状态（Core/AppState 关闭时调用；幂等）。
+///
+/// 不删除 `config/instance_id` 文件（同一 home 再次启动沿用同一 id）；只清掉内存中的
+/// 当前实例 id 与“恢复完成”标记，避免旧 Core 的状态被下一个 Core 误用。
+pub fn reset_instance_state() {
+    *INSTANCE_ID.write().unwrap_or_else(|e| e.into_inner()) = None;
+    RECOVERY_DONE.store(false, Ordering::SeqCst);
 }
 
 /// 标记本进程任务恢复已完成（孤儿清理的前置条件）
@@ -402,6 +423,37 @@ mod tests {
         assert!(!is_valid_instance_id("abc"));
         assert!(!is_valid_instance_id("ABCDEF012345"));
         assert!(!is_valid_instance_id("abcdef01234g"));
+    }
+
+    #[test]
+    fn test_instance_id_reinitializes_for_new_core_and_resets_recovery() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let config_a = dir_a.path().join("config");
+        let config_b = dir_b.path().join("config");
+        std::fs::create_dir_all(&config_a).unwrap();
+        std::fs::create_dir_all(&config_b).unwrap();
+        std::fs::write(config_a.join("instance_id"), "aaaaaaaaaaaa").unwrap();
+        std::fs::write(config_b.join("instance_id"), "bbbbbbbbbbbb").unwrap();
+
+        let id_a = init_instance_id(&config_a).expect("A 实例 id");
+        assert_eq!(id_a, "aaaaaaaaaaaa");
+        assert_eq!(own_namespace().as_deref(), Some("inst-aaaaaaaaaaaa"));
+        mark_recovery_done();
+        assert!(recovery_done());
+
+        // 同进程第二次 Core 启动：必须换成新 config_dir 的 id，且恢复标记复位。
+        let id_b = init_instance_id(&config_b).expect("B 实例 id");
+        assert_eq!(id_b, "bbbbbbbbbbbb");
+        assert_eq!(own_namespace().as_deref(), Some("inst-bbbbbbbbbbbb"));
+        assert!(
+            !recovery_done(),
+            "新实例尚未恢复完成，不能沿用上一实例的 RECOVERY_DONE"
+        );
+
+        reset_instance_state();
+        assert!(own_namespace().is_none());
+        assert!(!recovery_done());
     }
 
     #[test]

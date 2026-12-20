@@ -321,6 +321,15 @@ impl ProxyFallbackManager {
         *self.updater.lock().await = Some(updater);
     }
 
+    /// 清空热更新执行器（Core/AppState 关闭时调用）。
+    ///
+    /// `AppState` 持有 `Arc<ProxyFallbackManager>`，而 `set_updater` 注入的
+    /// `Arc<dyn ProxyHotUpdater>` 又通常就是 `Arc<AppState>`：不清空会形成强引用环，
+    /// 旧 AppState 永远无法释放，且关闭后仍可能被代理回退任务热更新。
+    pub async fn clear_updater(&self) {
+        *self.updater.lock().await = None;
+    }
+
     /// 执行回退到直连的完整流程（热更新 + 启动探测任务）
     ///
     /// 在 `record_failure()` 返回 true 且 `allow_fallback=true` 时调用。

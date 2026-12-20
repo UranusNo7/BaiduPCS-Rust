@@ -95,6 +95,12 @@ pub struct FolderDownloadManager {
     /// 仅用于在文件夹自身未携带冲突策略时回退到用户设置的全局默认值，
     /// 见 `resolve_conflict_strategy`。存引用而非快照，保证设置页改动即时生效。
     app_config: Arc<RwLock<Option<Arc<RwLock<crate::config::AppConfig>>>>>,
+    /// pending-refill 兜底循环的停止令牌（Core/AppState 关闭时取消）。
+    ///
+    /// 该循环原先永久持 `Arc<FolderDownloadManager>` 且无退出条件：同进程重启 Core 时
+    /// 旧 manager 永远不会释放、循环每 3 秒继续跑。改为可取消后由
+    /// `AppState::shutdown` 调用 [`Self::stop_pending_refill_loop`]。
+    pending_refill_cancel: CancellationToken,
 }
 
 /// 🔥 文件夹快照节流落盘的最小间隔
@@ -393,6 +399,7 @@ impl FolderDownloadManager {
             download_manager_pool: Arc::new(RwLock::new(None)),
             persist_throttle: Arc::new(RwLock::new(PersistThrottle::default())),
             app_config: Arc::new(RwLock::new(None)),
+            pending_refill_cancel: CancellationToken::new(),
         }
     }
 
@@ -1350,6 +1357,7 @@ impl FolderDownloadManager {
     /// 待办的文件夹，避免无谓的落盘churn。
     pub fn start_pending_refill_loop(self: &Arc<Self>) {
         let manager = Arc::clone(self);
+        let shutdown = self.pending_refill_cancel.clone();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
@@ -1357,7 +1365,10 @@ impl FolderDownloadManager {
             ticker.tick().await;
 
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
 
                 // 先补写被节流挡下的快照（见 `PersistThrottle::dirty`）
                 manager.flush_dirty_folders(false).await;
@@ -1395,6 +1406,11 @@ impl FolderDownloadManager {
                 }
             }
         });
+    }
+
+    /// 停止待办补任务兜底循环（幂等；Core/AppState 关闭时调用）。
+    pub fn stop_pending_refill_loop(&self) {
+        self.pending_refill_cancel.cancel();
     }
 
     /// 🔥 启动文件夹进度监听器
@@ -2814,6 +2830,7 @@ impl FolderDownloadManager {
             download_manager_pool: self.download_manager_pool.clone(),
             persist_throttle: self.persist_throttle.clone(),
             app_config: self.app_config.clone(),
+            pending_refill_cancel: self.pending_refill_cancel.clone(),
         };
         let folder_id_clone = folder_id.clone();
 
@@ -4038,6 +4055,7 @@ impl FolderDownloadManager {
                 download_manager_pool: self.download_manager_pool.clone(),
                 persist_throttle: self.persist_throttle.clone(),
                 app_config: self.app_config.clone(),
+                pending_refill_cancel: self.pending_refill_cancel.clone(),
             };
             let folder_id = folder_id.to_string();
 

@@ -60,6 +60,9 @@ pub struct WebSocketManager {
     /// 所有连接
     connections: DashMap<String, WsConnection>,
 
+    /// Core 事件总线旁路（FFI 订阅者使用；为 None 时仅保留 WebSocket 行为）
+    core_event_bus: Option<Arc<crate::core::CoreEventBus>>,
+
     /// 🔥 用户原始订阅（不含派生 wildcard）
     ///
     /// `connection_id -> 用户实际调用 subscribe(...) 传入的原始 pattern 集合`。
@@ -97,6 +100,7 @@ impl WebSocketManager {
     pub fn new() -> Self {
         Self {
             connections: DashMap::new(),
+            core_event_bus: None,
             user_subscriptions: DashMap::new(),
             subscriptions: DashMap::new(),
             subscription_index: DashMap::new(),
@@ -104,6 +108,17 @@ impl WebSocketManager {
             last_sent: DashMap::new(),
             event_id_counter: Arc::new(AtomicU64::new(1)),
             running: AtomicBool::new(false),
+        }
+    }
+
+    /// 创建带 Core 事件总线旁路的 WebSocket 管理器。
+    ///
+    /// 所有经 `send_if_subscribed` 发布的 `TaskEvent` 都会先进入总线，
+    /// 与是否存在 WebSocket 连接无关。WebSocket 自己的订阅/节流逻辑保持不变。
+    pub fn with_core_event_bus(core_event_bus: Arc<crate::core::CoreEventBus>) -> Self {
+        Self {
+            core_event_bus: Some(core_event_bus),
+            ..Self::new()
         }
     }
 
@@ -493,6 +508,12 @@ impl WebSocketManager {
     /// - `event`: 任务事件
     /// - `group_id`: 可选的分组 ID（用于文件夹下载等场景）
     pub fn send_if_subscribed(&self, event: TaskEvent, group_id: Option<String>) {
+        // Core 事件总线旁路：先于「是否有 WebSocket 连接」的判断发布，
+        // 保证纯 FFI 订阅者（移动端/桌面端 App）在无 WebSocket 连接时也能收到事件。
+        if let Some(bus) = &self.core_event_bus {
+            bus.publish(event.clone());
+        }
+
         // 消息通知旁路：终态事件（转存 / 下载 / 备份完成或失败）异步推送到 Gotify / Webhook。
         // 必须放在连接数判断之前——没有打开前端页面时也要推送；内部只做廉价判断，不阻塞。
         crate::notification::observe_task_event(&event);

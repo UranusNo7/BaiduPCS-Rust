@@ -17,6 +17,15 @@ use super::types::*;
 /// 通过内核判断有效用户(effective uid/gid)是否对路径有写权限。
 /// 使用 faccessat + AT_EACCESS，自动覆盖 root、附加组(supplementary groups)、ACL 等情况，
 /// 避免手动解析权限位带来的误判。
+///
+/// Android 的 libc crate 未导出 `AT_EACCESS`（bionic 也仅部分版本支持该 flag），
+/// 使用 flags=0 走 real uid/gid 检查；普通 Android 应用的 real/effective uid 相同，
+/// 因此与桌面 Unix 的判定一致。
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
+const FACCESSAT_EACCESS: libc::c_int = libc::AT_EACCESS;
+#[cfg(target_os = "android")]
+const FACCESSAT_EACCESS: libc::c_int = 0;
+
 #[cfg(not(target_os = "windows"))]
 fn can_write_path(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -25,7 +34,7 @@ fn can_write_path(path: &Path) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, FACCESSAT_EACCESS) == 0 }
 }
 
 #[cfg(not(target_os = "windows"))]

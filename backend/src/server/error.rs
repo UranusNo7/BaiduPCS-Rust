@@ -144,6 +144,29 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+/// Core 错误 → HTTP 适配错误。
+///
+/// 保持现有 Web API 的状态码与文案风格：`CoreError.message` 直接作为
+/// 现有 `ApiError` 的 message，内部错误的 `details` 进入日志。
+impl From<crate::core::CoreError> for ApiError {
+    fn from(err: crate::core::CoreError) -> Self {
+        use crate::core::CoreErrorCode as C;
+        match err.code {
+            C::InvalidArgument => ApiError::BadRequest(err.message),
+            C::NotAuthenticated => ApiError::Unauthorized(err.message),
+            C::SessionExpired => ApiError::TokenExpired(err.message),
+            C::NotFound => ApiError::NotFound(err.message),
+            C::Conflict => ApiError::Conflict(err.message),
+            C::AccountUnavailable => ApiError::AccountNotAvailable,
+            C::ReadonlyMode => ApiError::ReadonlyMode,
+            C::Internal => ApiError::Internal(anyhow::anyhow!(
+                "{}",
+                err.details.unwrap_or(err.message)
+            )),
+        }
+    }
+}
+
 /// Result 类型别名
 pub type ApiResult<T> = Result<T, ApiError>;
 

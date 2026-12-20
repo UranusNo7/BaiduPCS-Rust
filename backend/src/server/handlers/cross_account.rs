@@ -1,7 +1,24 @@
-// 跨账号复制 / 移动 / 下载 API 处理器
+//! 跨账号操作 HTTP 适配器（薄层）。
+//!
+//! 业务编排全部在 [`crate::core::cross_account`]；本文件只保留：
+//! Axum 参数提取 → 调用 Core 用例 → 把结果 / `CoreError` 映射回旧契约。
+//!
+//! 旧契约注意：3 个跨账号路由的**所有**响应（成功、参数校验失败、未登录、任务不存在）
+//! 都是 HTTP 200 + `ApiResponse { code, message, data? }`，业务失败不改传输层状态：
+//! - `InvalidArgument` → `code=400`（字段/路径校验、源与目标同账号、账号不存在或未登录、
+//!   目标转存管理器未初始化）；
+//! - `NotAuthenticated` → `code=401`（`source_uid` 缺省且无活跃账号，文案“未登录”）；
+//! - `NotFound` → `code=404`（单任务查询不存在或过期，文案“任务不存在或已过期”）；
+//! - 其余意外类别兜底 `code=500`。
+//!
+//! `message` 直接沿用 `CoreError.message`（Core 已生成与旧 handler 完全一致的文案）。
+//!
+//! 旧公开路径兼容：请求 DTO 现定义在 Core，这里按原名称 re-export；
+//! `CrossAccountJob` / `CrossAccountMode` 也保持可从本模块解析
+//! （`handlers::cross_account::*`）。
 
-use crate::auth::Uid;
-use crate::cross_account::{self, CrossAccountJob, CrossAccountMode};
+use crate::core::cross_account as cross_account_core;
+use crate::core::{CoreError, CoreErrorCode};
 use crate::server::handlers::ApiResponse;
 use crate::server::AppState;
 use axum::{
@@ -9,82 +26,21 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use serde::Deserialize;
-use std::collections::HashSet;
 
-/// 创建跨账号复制 / 移动 / 下载任务请求
-#[derive(Debug, Deserialize)]
-pub struct CreateCrossAccountJobRequest {
-    /// 源账号；缺省为当前活跃账号
-    #[serde(default)]
-    pub source_uid: Option<u64>,
-    /// 目标账号（下载模式为负责下载的账号）
-    pub target_uid: u64,
-    /// 源账号中的文件 / 文件夹路径
-    pub paths: Vec<String>,
-    /// 目标账号中的保存目录（复制 / 移动必填）
-    #[serde(default)]
-    pub target_dir: String,
-    /// 本地下载目录（下载模式必填）
-    #[serde(default)]
-    pub local_download_path: Option<String>,
-    pub mode: CrossAccountMode,
-}
+pub use crate::core::cross_account::CreateCrossAccountJobRequest;
+pub use crate::cross_account::{CrossAccountJob, CrossAccountMode};
 
-/// 去掉尾部 `/`（根目录保持 `/`）
-fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim();
-    let stripped = trimmed.trim_end_matches('/');
-    if stripped.is_empty() {
-        "/".to_string()
-    } else {
-        stripped.to_string()
-    }
-}
-
-/// 校验请求字段并按模式建任务（账号是否存在由调用方另行校验）
-fn build_job(req: &CreateCrossAccountJobRequest, source: Uid, target: Uid) -> Result<CrossAccountJob, String> {
-    let paths = validate_source_paths(&req.paths)?;
-    if req.mode == CrossAccountMode::Download {
-        let local = req.local_download_path.as_deref().map(str::trim).unwrap_or_default();
-        if local.is_empty() {
-            return Err("请选择本地下载目录".to_string());
-        }
-        return Ok(CrossAccountJob::new_download(source, target, paths, local.to_string()));
-    }
-    if !req.target_dir.trim().starts_with('/') {
-        return Err(format!("目标目录必须以 / 开头: {}", req.target_dir));
-    }
-    Ok(CrossAccountJob::new(req.mode, source, target, paths, normalize_path(&req.target_dir)))
-}
-
-/// 校验并归一化源路径
-fn validate_source_paths(paths: &[String]) -> Result<Vec<String>, String> {
-    if paths.is_empty() {
-        return Err("请选择要操作的文件".to_string());
-    }
-    let mut seen = HashSet::new();
-    let mut normalized = Vec::with_capacity(paths.len());
-    for raw in paths {
-        if !raw.trim().starts_with('/') {
-            return Err(format!("路径必须以 / 开头: {}", raw));
-        }
-        let p = normalize_path(raw);
-        if p == "/" {
-            return Err("不能操作根目录".to_string());
-        }
-        if seen.insert(p.clone()) {
-            normalized.push(p);
-        }
-    }
-    // 只允许同一目录下的选中项（与网页版分享一致）。这同时排除了父子目录重叠
-    // （["/d", "/d/a.txt"] 会让分享里既有整个 d 又有平级的 a.txt）和跨目录同名
-    // （["/x/a.txt", "/y/a.txt"] 转存到同一目标目录必然冲突）。
-    let parent = cross_account::parent_dir(&normalized[0]);
-    if normalized.iter().any(|p| cross_account::parent_dir(p) != parent) {
-        return Err("跨账号操作只支持同一目录下的文件，跨目录的搜索结果请分批操作".to_string());
-    }
-    Ok(normalized)
+/// Core 错误 → 旧 HTTP 200 `ApiResponse::error(code, message)`。
+///
+/// 跨账号域历史上没有裸 `StatusCode` 错误分支；业务码仅 400/401/404（意外兜底 500）。
+fn core_error_to_response<T>(err: CoreError) -> Json<ApiResponse<T>> {
+    let code = match err.code {
+        CoreErrorCode::InvalidArgument => 400,
+        CoreErrorCode::NotAuthenticated => 401,
+        CoreErrorCode::NotFound => 404,
+        _ => 500,
+    };
+    Json(ApiResponse::error(code, err.message))
 }
 
 /// 创建跨账号复制 / 移动 / 下载任务（后台执行，立即返回任务快照）
@@ -94,45 +50,10 @@ pub async fn create_cross_account_job(
     State(state): State<AppState>,
     Json(req): Json<CreateCrossAccountJobRequest>,
 ) -> Result<Json<ApiResponse<CrossAccountJob>>, StatusCode> {
-    let source = match req.source_uid {
-        Some(raw) => Uid::new(raw),
-        None => match *state.active_uid.read().await {
-            Some(uid) => uid,
-            None => return Ok(Json(ApiResponse::error(401, "未登录".to_string()))),
-        },
-    };
-    let target = Uid::new(req.target_uid);
-    let job = match build_job(&req, source, target) {
-        Ok(job) => job,
-        Err(msg) => return Ok(Json(ApiResponse::error(400, msg))),
-    };
-    if source == target {
-        let msg = match req.mode {
-            CrossAccountMode::Download => "下载账号与文件所属账号相同，请直接下载",
-            _ => "源账号与目标账号相同，请使用普通的复制 / 移动",
-        };
-        return Ok(Json(ApiResponse::error(400, msg.to_string())));
+    match cross_account_core::create_cross_account_job(&state, req).await {
+        Ok(job) => Ok(Json(ApiResponse::success(job))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
-    let target_label = match req.mode {
-        CrossAccountMode::Download => "下载账号",
-        _ => "目标账号",
-    };
-    for (uid, label) in [(source, "源账号"), (target, target_label)] {
-        if state.client_for_or_active(Some(uid)).await.is_none() {
-            return Ok(Json(ApiResponse::error(
-                400,
-                format!("{}（uid={}）不存在或未登录", label, uid.raw()),
-            )));
-        }
-    }
-    if state.transfer_manager_for(target).is_none() {
-        return Ok(Json(ApiResponse::error(
-            400,
-            "目标账号转存管理器未初始化，请重新登录目标账号".to_string(),
-        )));
-    }
-
-    Ok(Json(ApiResponse::success(cross_account::spawn_job(&state, job))))
 }
 
 /// 查询单个跨账号任务
@@ -142,9 +63,9 @@ pub async fn get_cross_account_job(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ApiResponse<CrossAccountJob>>, StatusCode> {
-    match state.cross_account_jobs.get(&id) {
-        Some(job) => Ok(Json(ApiResponse::success(job))),
-        None => Ok(Json(ApiResponse::error(404, "任务不存在或已过期".to_string()))),
+    match cross_account_core::get_cross_account_job(&state, &id).await {
+        Ok(job) => Ok(Json(ApiResponse::success(job))),
+        Err(err) => Ok(core_error_to_response(err)),
     }
 }
 
@@ -154,79 +75,89 @@ pub async fn get_cross_account_job(
 pub async fn list_cross_account_jobs(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<Vec<CrossAccountJob>>>, StatusCode> {
-    Ok(Json(ApiResponse::success(state.cross_account_jobs.list())))
+    match cross_account_core::list_cross_account_jobs(&state).await {
+        Ok(jobs) => Ok(Json(ApiResponse::success(jobs))),
+        Err(err) => Ok(core_error_to_response(err)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn req(json: &str) -> CreateCrossAccountJobRequest {
-        serde_json::from_str(json).unwrap()
-    }
-
-    fn build(json: &str) -> Result<CrossAccountJob, String> {
-        build_job(&req(json), Uid::new(1), Uid::new(2))
+    /// 旧契约映射：Core 错误类别 → 旧 `ApiResponse.code`（HTTP 始终 200）。
+    #[test]
+    fn core_error_maps_to_legacy_business_codes() {
+        let cases = [
+            (CoreError::invalid_argument("x"), 400),
+            (CoreError::not_authenticated("未登录"), 401),
+            (CoreError::not_found("任务不存在或已过期"), 404),
+            (CoreError::internal("x"), 500),
+            (CoreError::session_expired("x"), 500),
+            (CoreError::account_unavailable(), 500),
+            (CoreError::conflict("x"), 500),
+            (CoreError::readonly_mode(), 500),
+        ];
+        for (err, expected) in cases {
+            let Json(resp) = core_error_to_response::<CrossAccountJob>(err.clone());
+            assert_eq!(resp.code, expected, "err={err:?}");
+            assert_eq!(resp.message, err.message);
+            assert!(resp.data.is_none());
+        }
     }
 
     #[test]
-    fn source_paths_normalize_and_dedup() {
-        let paths = validate_source_paths(&["/a/b/".into(), "/a/b".into(), "/a/c".into()]).unwrap();
-        assert_eq!(paths, vec!["/a/b".to_string(), "/a/c".to_string()]);
+    fn legacy_error_responses_keep_exact_messages_and_omit_data() {
+        let Json(resp) = core_error_to_response::<CrossAccountJob>(CoreError::not_authenticated(
+            cross_account_core::NOT_LOGGED_IN_MESSAGE,
+        ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json, serde_json::json!({"code": 401, "message": "未登录"}));
+
+        let Json(resp) =
+            core_error_to_response::<CrossAccountJob>(CoreError::not_found(
+                cross_account_core::JOB_NOT_FOUND_MESSAGE,
+            ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"code": 404, "message": "任务不存在或已过期"})
+        );
+
+        let Json(resp) = core_error_to_response::<CrossAccountJob>(CoreError::invalid_argument(
+            "目标账号转存管理器未初始化，请重新登录目标账号",
+        ));
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["code"], 400);
+        assert_eq!(
+            json["message"],
+            "目标账号转存管理器未初始化，请重新登录目标账号"
+        );
+        assert!(json.get("data").is_none());
     }
 
     #[test]
-    fn source_paths_require_same_parent() {
-        // 父子重叠
-        assert!(validate_source_paths(&["/d".into(), "/d/a.txt".into()]).is_err());
-        // 跨目录同名
-        assert!(validate_source_paths(&["/x/a.txt".into(), "/y/a.txt".into()]).is_err());
-        // 同目录多选、根目录多选
-        assert!(validate_source_paths(&["/d/a".into(), "/d/b".into()]).is_ok());
-        assert!(validate_source_paths(&["/a".into(), "/b".into()]).is_ok());
-    }
-
-    #[test]
-    fn source_paths_reject_bad_input() {
-        assert!(validate_source_paths(&[]).is_err());
-        assert!(validate_source_paths(&["a/b".into()]).is_err());
-        assert!(validate_source_paths(&["/".into()]).is_err());
-    }
-
-    #[test]
-    fn build_copy_move_job_normalizes_target_dir() {
-        let job = build(r#"{"target_uid":2,"paths":["/a"],"target_dir":"/dst/","mode":"move"}"#).unwrap();
-        assert_eq!(job.mode, CrossAccountMode::Move);
-        assert_eq!(job.target_dir, "/dst");
-        assert!(job.local_download_path.is_none());
-        let job = build(r#"{"target_uid":2,"paths":["/a"],"target_dir":"/","mode":"copy"}"#).unwrap();
-        assert_eq!(job.target_dir, "/");
-        // 复制 / 移动必须给出网盘目录
-        assert!(build(r#"{"target_uid":2,"paths":["/a"],"target_dir":"dst","mode":"copy"}"#).is_err());
-        assert!(build(r#"{"target_uid":2,"paths":["/a"],"mode":"copy"}"#).is_err());
-    }
-
-    #[test]
-    fn build_download_job_requires_local_path() {
-        let job = build(
-            r#"{"target_uid":2,"paths":["/d/a","/d/b"],"local_download_path":" D:/dl ","mode":"download"}"#,
-        )
+    fn legacy_public_dto_paths_remain_addressable_from_handler_module() {
+        let req: crate::server::handlers::cross_account::CreateCrossAccountJobRequest =
+            serde_json::from_str(
+                r#"{"target_uid":2,"paths":["/a"],"target_dir":"/dst/","mode":"move"}"#,
+            )
             .unwrap();
-        assert_eq!(job.mode, CrossAccountMode::Download);
-        assert_eq!(job.paths, vec!["/d/a".to_string(), "/d/b".to_string()]);
-        assert_eq!(job.local_download_path.as_deref(), Some("D:/dl"));
-        assert_eq!(job.target_dir, "");
-        assert!(build(r#"{"target_uid":2,"paths":["/a"],"mode":"download"}"#).is_err());
-        assert!(build(r#"{"target_uid":2,"paths":["/a"],"local_download_path":"  ","mode":"download"}"#).is_err());
-        // 源路径规则对下载同样适用
-        assert!(build(r#"{"target_uid":2,"paths":["/x/a","/y/b"],"local_download_path":"D:/dl","mode":"download"}"#).is_err());
-    }
-
-    #[test]
-    fn request_mode_deserializes() {
-        let r = req(r#"{"target_uid":2,"paths":["/a"],"target_dir":"/","mode":"move"}"#);
-        assert_eq!(r.mode, CrossAccountMode::Move);
-        assert!(r.source_uid.is_none());
-        assert_eq!(req(r#"{"target_uid":2,"paths":["/a"],"mode":"download"}"#).mode, CrossAccountMode::Download);
+        assert_eq!(req.mode, crate::server::handlers::cross_account::CrossAccountMode::Move);
+        assert_eq!(req.source_uid, None);
+        let job = crate::cross_account::CrossAccountJob::new(
+            req.mode,
+            crate::auth::Uid::new(1),
+            crate::auth::Uid::new(2),
+            vec!["/a".to_string()],
+            req.target_dir.clone(),
+        );
+        let legacy: crate::server::handlers::ApiResponse<
+            crate::server::handlers::cross_account::CrossAccountJob,
+        > = ApiResponse::success(job);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["code"], 0);
+        assert_eq!(json["message"], "Success");
+        assert_eq!(json["data"]["mode"], "move");
     }
 }
