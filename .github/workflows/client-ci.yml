@@ -75,7 +75,11 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # Pin the toolchain the client was built and tested with (Dart
+          # 3.12.2). Flutter 3.50+ deprecates package:flutter/material.dart in
+          # favor of material_ui, which turns `flutter analyze` red as info
+          # diagnostics even though this app does not use that package yet.
+          flutter-version: 3.44.6
           cache: true
 
       - name: Set up Rust toolchain (cargokit builds the FFI bridge)
