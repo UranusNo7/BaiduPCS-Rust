@@ -3650,3 +3650,218 @@ transfer/backup` 的内层带 `"event_type":"<事件名>"`，`share_sync` 的内
   - **Android 直发 Release `app/build/app/outputs/flutter-apk/app-release.apk`：150,965,425 bytes，2026-12-20 21:23:00，SHA256 `8B3D878F0FFDF59F74D1A94D414678C9C5D0657FA5252B9AF893F3BC80D90094`**（`assembleRelease` 58.8s；upload key `CN=BaiduPCS Upload`，证书 SHA256 `826c3796…095b`；最终 release registrant 不含 `IntegrationTestPlugin`）。可直接覆盖安装 18:20:57 的旧直发包（同签名）。
   - AAB `app/build/app/outputs/bundle/release/app-release.aab`：138,424,018 bytes，2026-12-20 21:23:13，SHA256 `4F1B5AFC48972EBC4F738B43A1BA6C48CEB47F5385A93C084CCCF17963D34174`（附带产物，直发不用）；Debug APK 359,561,385 bytes，2026-12-20 21:23:40，SHA256 `3E589C8002A4C4DA80CC17AFA7CADCFF80013D55F1C63D0F6050D8BD28E84E28`（仅开发）。
   - 以上为移除顶部状态条后的最新直发包；§8 的 Windows `20,863,932`/`BA50CA4D…`、Android `0AD16C6E…` 已被覆盖为历史。签名密钥/凭据仍仅在 `D:\Keys`，未改动未写入文档/日志。
+
+### 10. 网盘内复制/移动到其他目录（最新）
+
+#### 范围与入口
+
+- 新增「把网盘中的文件/文件夹复制或移动到网盘其他目录」；Core/FFI 已由 Lead
+  完成并导出（`copyFiles` / `moveFiles` → `FileOperationResultDto`），本次**未改**
+  `app/rust/**`、`app/lib/src/rust/**`、`backend/**`、pubspec、Android/Kotlin、CI、
+  package 文件，未 commit；保留之前所有动画/Android 存储/状态条改动。没有跑
+  release/APK/AAB 构建（按 Lead 要求由 Lead 最后统一构建；§9 的产物哈希仍是当时
+  的最新直发包，不包含本节 UI 变更）。
+- `FilesPage` 入口：
+  - 桌面右键菜单（文件与文件夹）新增「复制到…」「移动到…」（key
+    `files-context-copyTo` / `files-context-moveTo`）；右键单条始终只作用于该条
+    快照，即使已有其它多选/该条也在多选中，也不依赖其它已选项目。
+  - 桌面工具栏有选中时显示/启用「复制」「移动」（key `files-toolbar-copy` /
+    `files-toolbar-move`），作用于 `selectedEntries` 快照和对应 ids。
+  - 手机底部选择栏保留 `files-mobile-download`、`files-mobile-share`、
+    `files-mobile-delete`、`files-mobile-clear` 原 keys/可用性，新增可见文字的
+    「复制」「移动」按钮（key `files-mobile-copy` / `files-mobile-move`）；改为
+    上行「已选择 N 项 + 清除」、下行 `Wrap` 的紧凑图标+文字按钮，400×860 与
+    360×800 自动换行不 overflow，不再只在窄屏藏成不可发现图标。
+  - 仅在当前 repository 实现可选 `CloudFileOperationsRepository` 时显示这些入口；
+    旧 `FilesRepository` 测试替身/历史仓库不显示入口且旧测试不受影响。操作支持
+    多选、搜索结果、文件与文件夹；搜索结果出操作时目标选择器从当前
+    `FilesState.folderId`/路径/fsId/面包屑开始（即搜索所在当前文件夹，或根）。
+- 操作期间 `_fileOperationBusy` + 确认弹窗 `_submitting` + controller
+  `_cloudOperationBusy` 三层防重入：工具栏/底栏/右键复制移动入口禁用、重复确认
+  无效、controller 并发调用抛 `operation_busy`；确认提交时按钮禁用并显示 spinner
+  「正在复制…/正在移动…」，取消按钮与返回关闭也被禁用。取消任意一步（目标选择
+  器取消/确认弹窗取消）零 FFI/零列表刷新/保留选择与输入。
+
+#### 数据层与结果/错误语义
+
+- `lib/data/models.dart`：`CloudFileConflictPolicy { keepBoth, skipExisting, overwrite }`
+  映射 Core `ondup`：`keepBoth -> newcopy`、`skipExisting -> fail`、
+  `overwrite -> overwrite`（`policy.ondup`）；`CloudFileOperationKind { copy, move }`；
+  `CloudFileFailedItem { from, to, errorCode, isDir, isConflict }`（
+  `isConflict == (errorCode == -8)`）；`CloudFileOperationItem { from, to }`；
+  `CloudFileOperationResult { total, succeeded, failedItems, items, message, errno,
+  taskErrno, stillRunning, policy, failedCount, hasFailures, hasConflict, isConflict }`
+  （结果级 `isConflict` = 有失败且全部失败项都是 -8）。
+- `lib/data/repositories.dart`：新增可选
+  `abstract interface class CloudFileOperationsRepository`，方法
+  `copyFiles(List<String> fileIds, {required String destPath, required
+  CloudFileConflictPolicy policy})` / `moveFiles(...)`，不修改旧 `FilesRepository`。
+- `lib/data/ffi/ffi_files_repository.dart`：
+  - `FfiFilesApi` 追加可选 `copyFiles`/`moveFiles` 注入，默认 `rust.copyFiles`/
+    `rust.moveFiles`；旧测试构造不变。`FfiFilesRepository` 实现新 capability。
+  - 先按 fsId 缓存解析**全部** ids 再调 FFI：空 ids 本地返回空结果（total=0/
+    succeeded=0/无 failedItems/无 items/policy 保留）且零 FFI；trim 后去重保序；
+    任一未知/过期 id 抛 `CoreException(code:'not_found', message:'文件不存在或列表
+    已过期，请刷新后重试', retryable:false)` 且零 FFI（先验证完再调用）。
+  - items 按 `{path: 源缓存规范路径, dest: normalizeRemotePath(destPath),
+    newname: 源路径 basename}` 构造；`ondup = policy.ondup`；`guardFfi` 透传
+    BridgeError（code/message/retryable/details）。
+  - 结果映射：`kind` trim 小写后仅接受 `success`/`failed`。`success` 且
+    `failedItems` 为空 → 全成功，`succeeded=total`（`total=raw.total>0 ?
+    raw.total : 输入去重项数`）；`failed` 且有 `failedItems`（或任何带
+    failedItems 的响应）→ 部分完成，未列出项默认成功，
+    `succeeded=(total - failedItems.length)` 夹到 `0..total`，保留原始
+    `message/errno/taskErrno/stillRunning/policy` 与 items/failedItems；`failed`
+    且无 failedItems，或 `kind` 异常 → 抛
+    `CoreException(code:'copy_failed'|'move_failed', message: raw.message 非空原文
+    否则「复制失败」/「移动失败」, retryable:false)`。`failedItems` 非空且
+    `stillRunning=true` 时仍保留 running 状态。
+  - 缓存：copy 完全不改缓存（也不为副本伪造 cache id）；move 成功后按
+    `result.items` 的 from→to 更新源缓存（`_moveCachedSubtree` 包含子树前缀，
+    文件/文件夹后代 id 指向新路径）；无 items 时仅对**未失败源**执行子树 evict，
+    失败源保留可重试；失败/异常不虚报成功、不更新未确认项。之后用原 fsId 发操作
+    会路由到新路径，不再拿旧路径/旧 id。
+- `FilesController.copyEntries/moveEntries`（`files_controller.dart`）：检测
+  capability；本地/并发 busy guard；调用 repository；仅 `succeeded > 0` 时
+  `refresh(keepSelectionIds: failedSourceIds)`（普通 refresh 默认仍清选择）。失败源
+  id 由 result.failedItems.from 路径与操作前 state.entries 映射；刷新后只保留仍
+  存在的失败源选中。全冲突 skip（succeeded=0）不刷新、不闪列表、保留原选择；
+  全成功刷新并清选择；异常（CoreException/其它）直接向上抛、不刷新、保留当前
+  选择与 entries。`cloudOperationBusy`/`supportsCloudFileOperations` 可观测。
+- `FakeBackend`/`FakeFilesRepository`（`fake_backend.dart`/`fake_repositories.dart`）
+  增加真实内存语义并仍实现旧接口：
+  - copy 深拷贝源子树：每个克隆节点全新 id（`folder-copy-N`/`file-copy-N`），保留
+    kind/size/modifiedAt/层级名称；源与原子树不变。move 保留源与子树 id，改父与名，
+    所有子树路径随 `_pathOf` 更新。目标必须 root 或存在文件夹，源必须存在；校验全部
+    在修改前完成，失败不产生部分写入。
+  - 同一批源若任一 `parentId == 目标文件夹`（原父目录）抛
+    `invalid_argument`「不能复制/移动到原文件夹，请选择其他目标文件夹」；选源文件夹
+    目标为其自身/子孙同样 `invalid_argument`（复制/移动中文文案区分）；目标/源
+    不存在抛 `not_found` 中文。
+  - 冲突同名大小写不敏感：`keepBoth` 自动生成不冲突名称 `x(1).ext` / `dir(1)`（继续
+    `(2)`…，文件保留末尾扩展名、文件夹无扩展名）；`skipExisting` 保留目标原项并
+    返回 `CloudFileFailedItem(from:源路径, to:拟目标路径, errorCode:-8, isDir:...)`，
+    其余项继续；`overwrite` 先删除目标同名节点整棵子树再放入（文件替换、文件夹整个
+    替换不合并）并避免删除包含源项目的祖先。结果 total=源项数、succeeded=成功
+    items 数、failedItems/items 对应，全冲突 message 非空「目标目录已有同名项」、
+    部分「部分项目未完成」、全成功 null。记录 `fileOperationCalls`（kind/ids/
+    destPath/policy）；测试钩子 `fileOperationError`（记录后抛错且零变更）、
+    `fileOperationGate`（无 Timer 待定）。demo 初始节点/旧断言未改。
+
+#### 目标文件夹选择器
+
+- 扩展既有 `lib/features/files/transfer_target_picker.dart`，旧
+  `showTransferTargetPicker`/`TransferTargetPickerDialog` 默认配置与行为保持
+  （默认从根开始、旧标题/图标/确认文案/`transfer-target-*` keys/分页/错误重试全
+  不变）。新增可选：`initialFolderId`、`initialBreadcrumbs`、`startAtInitial`
+  （copy/move 用 true）、`title`、`icon`、`confirmLabel`、
+  `destinationValidator: String? Function(String targetPath)`。
+- copy/move 使用自定义标题「选择复制/移动目标文件夹」、图标 copy/move、确认文字
+  「选择此文件夹」；初始 crumbs 来自当前 `FilesState.breadcrumbs`（根 + 当前路径
+  各级实际 folder id；最后一级用 `initialFolderId`/`initialFsId`）；无 breadcrumbs
+  时按 `initialPath` 构造回退。搜索时保持在当前文件夹。首帧加载当前目录；仍只列
+  文件夹、支持进入/上移/根/面包屑/刷新/分页加载更多/空/错重试；导航不改变 Files
+  页面当前位置。
+- `fileOperationDestinationError`（`lib/features/files/file_operation_dialogs.dart`）：
+  归一化 target；任一源满足 `target == remoteParentPath(normalize(source.path))`
+  → 复制「不能复制到原文件夹，请选择其他目标文件夹」/移动「不能移动到原文件夹，
+  请选择其他目标文件夹」；任一源为文件夹且 `target == sourcePath` 或
+  `target.startsWith('$sourcePath/')` → 复制「不能复制到所选文件夹自身或其子目录」/
+  移动「不能移动到所选文件夹自身或其子目录」。根目录 `/` 合法，除非有源本就在根
+  （同父规则）。当前目标非法时在选择区下方显示红色原因（key
+  `file-op-target-invalid`）并禁用 `transfer-target-confirm`；点击无效不返回选择、
+  不发任何 FFI。选择器本身不调用 repository 写方法；Core 对其它限制的报错由操作
+  弹窗/CoreException 透传。
+
+#### 确认/冲突策略与反馈
+
+- `FileOperationConfirmDialog`（`file_operation_dialogs.dart`，key
+  `file-op-confirm-dialog`）：标题「复制到 <目标路径>」/「移动到 <目标路径>」，
+  源摘要（`file-op-confirm-sources`：最多列 3 个名称+图标，其余 `+N`）、目标路径
+  （`file-op-confirm-target`）、冲突策略区。默认 `keepBoth`；三个可点选项 key：
+  `file-op-policy-keepBoth` / `file-op-policy-skipExisting` /
+  `file-op-policy-overwrite`，各自有标题与说明。选中 overwrite 时显示红色危险框
+  （key `file-op-overwrite-warning`）：「覆盖后不可恢复：同名文件将被源文件替换；
+  同名文件夹会被整个替换（不是合并），目标文件夹内原有内容将丢失。」确认按钮
+  `file-op-confirm-submit`（默认「确认复制/确认移动」，busy 时 spinner+「正在复制…/
+  正在移动…」禁用）；取消 `file-op-confirm-cancel`（busy 时禁用）；`PopScope` 在
+  busy 时禁止返回关闭。确认时调用 controller；成功 pop 结果；CoreException/
+  其它异常留在弹窗内（key `file-op-confirm-error` 显示原文/通用提示）并恢复按钮
+  可重试，策略选择保留；同时页面 SnackBar 显示 Core 原文。
+- 结果反馈 `fileOperationFeedbackMessage`（全部新增字符串均
+  `_t('中文','English')`）：
+  - 全成功：「已复制 N 项到 /目标」/「已移动 N 项到 /目标」；
+  - 全部同名冲突 skip：「目标目录已有同名项，已跳过 N 项」（保留选择，可改策略重试）；
+  - 部分成功：「已复制/移动 X 项，Y 项未完成（同名冲突）」；混合冲突+其它错误
+    「同名冲突 M 项，其余错误码 …」；非冲突失败且 result.message 非空时展示 Core
+    raw message，否则展示错误码；全失败「复制/移动失败，Y 项未完成（…）」；
+  - `stillRunning=true` 永不声称全部完成：「已复制/移动 X 项，后台仍在处理剩余
+    项目」（有失败附「Y 项未完成，后台仍在处理剩余项目」；X=0 提示任务仍在后台
+    处理，请稍后刷新查看）。部分成功仍按 controller 规则刷新；无后台轮询/自动
+    刷新，以结果状态与当前列表为准。
+  - 全局 CoreException（例如无权限/核心 busy）由页面 `_runFileOperation` 捕获，
+    用 `_messageFor` 显示 Core 原文 SnackBar（DEMO_UNAVAILABLE 仍按旧映射），不
+    清选择、不刷新、不吞错；弹窗内可重试或取消。无未捕获异常/崩溃。
+
+#### 新增测试（52 个）与验证实数
+
+- `test/ffi_file_operations_repository_test.dart` 13：空 ids 零 FFI；未知 id 精确
+  not_found 且零调用；去重保序/ dest normalize / basename newname；
+  keepBoth/skipExisting/overwrite→newcopy/fail/overwrite（copy/move）；success
+  映射+total 回退；failed 带 failedItems 的 succeeded 夹取/raw message/errno/
+  taskErrno/stillRunning/conflict 辅助；failed 无 failedItems/异常 kind 抛错
+  原文/fallback；BridgeError details；copy 不动缓存；move 文件/文件夹子树
+  更新；partial 无 items evict 仅成功源、失败源保留；有 items 仅更新/保留失败源。
+- `test/fake_file_operations_test.dart` 11：copy 文件/文件夹深拷贝子树；keepBoth
+  大小写不敏感 file/folder `(1)`/`(2)`；skipExisting 全冲突 -8 与部分处理；
+  overwrite 文件与文件夹整棵替换不合并；同父/自身/子孙/缺失目标源全部在变更前
+  invalid_argument/not_found；move 文件/文件夹子树 id 保留、路径更新、keepBoth
+  冲突改名、overwrite 整棵替换；空 ids/脚本错误/gate/记录。
+- `test/files_controller_file_operations_test.dart` 8：copy/move 成功刷新+清选择+
+  目标可见/源消失；全冲突不刷新不清选择；partial copy/move 只保留失败源；Core
+  error 原样抛出/保留选择不刷新；并发 gate busy guard；无 capability 本地拒绝。
+- `test/file_operation_target_picker_test.dart` 8：目标规则矩阵（同父 copy/move
+  文案、自身/子孙双操作文案、根合法/根有源同父非法、多源任一非法）；copy/move
+  配置下从当前 folder/面包屑启动、只列文件夹、自定义标题/图标/确认、invalid key
+  显示+确认禁用+无效点击不返回；进入/返回/上移/面包屑/根、move 文案；copy
+  自身/子孙文案；分页 load-more+取消 null；默认配置旧标题/确认/根启动不变。
+- `test/files_copy_move_widget_test.dart` 12：桌面文件/文件夹右键菜单入口与非法
+  目标零请求/取消；多选中右键单条只作用于该条+确认源/目标摘要+成功刷新清选择；
+  桌面工具栏多选文件+文件夹 copy→目标目录 UI 可见深拷贝；右键 move 文件源行消失；
+  keepBoth 重名 UI 生成 `项目计划书(1).pdf`；skipExisting 全冲突保留选择/不刷新+
+  重试 overwrite 危险提示并替换；partial skip 提示+保留失败源选择；overwrite
+  文件夹整替不合并；picker/confirm 取消零请求+gated busy 禁用防重+完成；全局
+  CoreException 原文 SnackBar+inline 错误+保留选择+不刷新+重试成功；搜索选择
+  （picker 从当前 /工作文档 开始、完成后搜索 query 保留刷新）；手机 400×860 与
+  360×800 底栏旧 keys+copy/move 可见可用无 overflow、确认策略/危险提示/真实复制
+  完成。
+- `flutter analyze --no-pub` → **No issues found!**
+- `flutter test --no-pub` → **1103 passed**（基线 1051 + 新增 52；约 55 秒，全绿，
+  旧测试/断言零改动；之前动画、Core 状态条、Android 存储等全部测试保留通过）。
+- 未运行 Windows/Android release 构建或真机/模拟器冒烟（按任务分工由 Lead 最后
+  统一构建）；没有新增/修改 pubspec 依赖、Rust/FFI 生成文件、原生代码。
+
+#### 边界/未做
+
+- **真实百度账号联网端到端未验证**：Core/FFI 的 copy/move 已由 Lead/Rust 侧实现
+  与测试；本次只通过 FfiRepository 注入 fake 响应（模拟 success/failed/partial/
+  failedItems/BridgeError/stillRunning）验证 Dart 映射与缓存，通过 FakeBackend
+  内存语义 + widget 验证 UI 全流程。真实网盘的同名冲突返回码（-8）、部分失败、
+  远端 long-running task/errno 文案、`overwrite` 服务端行为、大文件/大量项目、
+  加密/特殊文件夹限制均由真实 Core 决定，未在真实账号网络跑过。
+- overwrite 不可恢复/无回收站/无撤销：UI 明确红色警告并在确认前必须选择；同名
+  文件夹按 Core/Fake 语义整个替换而非合并，目标文件夹内原内容会丢失。未实现
+  操作历史/撤销/回收站。`stillRunning` 仅忠实反馈后台仍在处理；未实现轮询任务
+  完成、推送刷新或取消后台任务；需要用户稍后刷新查看。
+- 目标选择器不允许选取「源所在原父目录」或所选文件夹自身/子孙（Core 对整批
+  同父 invalid_argument 与 UI 规则）；不支持跨账号/分享到其它用户网盘；只操作
+  当前账号网盘内路径。目标选择器仍列出全部可读文件夹，加密/特殊限制若 Core
+  拒绝以核心错误原文透传，不在 UI 预判。Copy 副本的新 fs_id 未由结果给出，缓存
+  不伪造副本 id（需要进入目标目录重新 listing 得到）；move 缓存更新依赖
+  result.items（无 items 时 evict 未失败源）。如果用户在操作后未刷新而继续用旧
+  列表 id，Ffi 会按缓存更新/evict 与 not_found 守卫处理。
+- FakeBackend 的 `(n)` 命名、错误文案、modifiedAt 保持等只用于可预测测试，不
+  声称与真实 Core 的自动重命名格式逐字一致；未模拟加密类型校验（可选未做）和
+  服务器异步任务；测试通过 `FakeBackend(latency: Duration.zero)`/gate 实现零
+  Timer 确定性。真实 Core/UI 的最终 release 构建与真机冒烟由 Lead 统一完成并
+  记录最新产物哈希（§9 哈希不包含本节）。

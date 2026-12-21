@@ -6,6 +6,7 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/theme/app_palette.dart';
 import '../../core/theme/app_tokens.dart';
 import '../../data/models.dart';
+import '../../data/remote_paths.dart';
 import '../../data/repositories.dart';
 
 /// Chosen cloud target folder returned by [showTransferTargetPicker].
@@ -23,6 +24,11 @@ class TransferTargetSelection {
   String toString() => 'TransferTargetSelection($path, fsId=$fsId)';
 }
 
+/// Optional copy/move destination rule. Receives the normalised current target
+/// folder path; returns a localized invalid reason (confirm is disabled), or
+/// null when acceptable.
+typedef TransferDestinationValidator = String? Function(String targetPath);
+
 /// Opens a modal picker that lists folders of the user's own netdisk via
 /// [FilesRepository]. Returns `null` when cancelled; never changes the Files
 /// page navigation and never calls transfer APIs.
@@ -31,6 +37,13 @@ Future<TransferTargetSelection?> showTransferTargetPicker(
   required FilesRepository repository,
   required String initialPath,
   required int initialFsId,
+  String? initialFolderId,
+  List<FolderCrumb>? initialBreadcrumbs,
+  bool startAtInitial = false,
+  String? title,
+  IconData? icon,
+  String? confirmLabel,
+  TransferDestinationValidator? destinationValidator,
 }) {
   return showDialog<TransferTargetSelection>(
     context: context,
@@ -39,6 +52,13 @@ Future<TransferTargetSelection?> showTransferTargetPicker(
       repository: repository,
       initialPath: initialPath,
       initialFsId: initialFsId,
+      initialFolderId: initialFolderId,
+      initialBreadcrumbs: initialBreadcrumbs,
+      startAtInitial: startAtInitial,
+      title: title,
+      icon: icon,
+      confirmLabel: confirmLabel,
+      destinationValidator: destinationValidator,
     ),
   );
 }
@@ -69,11 +89,25 @@ class TransferTargetPickerDialog extends StatefulWidget {
     required this.repository,
     required this.initialPath,
     required this.initialFsId,
+    this.initialFolderId,
+    this.initialBreadcrumbs,
+    this.startAtInitial = false,
+    this.title,
+    this.icon,
+    this.confirmLabel,
+    this.destinationValidator,
   });
 
   final FilesRepository repository;
   final String initialPath;
   final int initialFsId;
+  final String? initialFolderId;
+  final List<FolderCrumb>? initialBreadcrumbs;
+  final bool startAtInitial;
+  final String? title;
+  final IconData? icon;
+  final String? confirmLabel;
+  final TransferDestinationValidator? destinationValidator;
 
   @override
   State<TransferTargetPickerDialog> createState() =>
@@ -84,9 +118,7 @@ class _TransferTargetPickerDialogState
     extends State<TransferTargetPickerDialog> {
   static const int _pageSize = 50;
 
-  List<_PickerCrumb> _crumbs = const <_PickerCrumb>[
-    _PickerCrumb(label: '', folderId: FilesRepository.rootFolderId, fsId: 0),
-  ];
+  late List<_PickerCrumb> _crumbs;
   DirectoryListing? _listing;
   bool _loading = true;
   String? _error;
@@ -95,12 +127,66 @@ class _TransferTargetPickerDialogState
   String? _loadMoreError;
   int _requestSeq = 0;
 
+  bool get _startAtInitial =>
+      widget.startAtInitial ||
+      widget.destinationValidator != null ||
+      widget.initialFolderId != null ||
+      widget.initialBreadcrumbs != null;
+
   @override
   void initState() {
     super.initState();
+    _crumbs = _initialCrumbs();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_loadTarget(List<_PickerCrumb>.of(_crumbs)));
     });
+  }
+
+  List<_PickerCrumb> _initialCrumbs() {
+    final _PickerCrumb root = _PickerCrumb(
+      label: '',
+      folderId: FilesRepository.rootFolderId,
+      fsId: 0,
+    );
+    if (!_startAtInitial) return <_PickerCrumb>[root];
+    final List<_PickerCrumb> crumbs = <_PickerCrumb>[root];
+    final List<FolderCrumb>? breadcrumbs = widget.initialBreadcrumbs;
+    if (breadcrumbs != null && breadcrumbs.isNotEmpty) {
+      for (int i = 0; i < breadcrumbs.length; i++) {
+        final FolderCrumb crumb = breadcrumbs[i];
+        final bool isLast = i == breadcrumbs.length - 1;
+        crumbs.add(
+          _PickerCrumb(
+            label: crumb.name,
+            folderId: isLast
+                ? (widget.initialFolderId ?? crumb.id)
+                : crumb.id,
+            fsId: isLast ? widget.initialFsId : 0,
+          ),
+        );
+      }
+      return crumbs;
+    }
+    final String normalized = normalizeRemotePath(widget.initialPath);
+    if (normalized == '/') return crumbs;
+    final List<String> segments = normalized.substring(1).split('/');
+    for (int i = 0; i < segments.length; i++) {
+      final bool isLast = i == segments.length - 1;
+      final String accumulated = '/${segments.sublist(0, i + 1).join('/')}';
+      crumbs.add(
+        _PickerCrumb(
+          label: segments[i],
+          folderId: isLast
+              ? (widget.initialFolderId ??
+                    (widget.initialFsId > 0
+                        ? widget.initialFsId.toString()
+                        : normalized))
+              : accumulated,
+          fsId: isLast ? widget.initialFsId : 0,
+        ),
+      );
+    }
+    return crumbs;
   }
 
   @override
@@ -317,12 +403,16 @@ class _TransferTargetPickerDialogState
         _error == null &&
         _listing != null &&
         folders.isEmpty;
+    final String? invalidReason = widget.destinationValidator?.call(
+      _currentPath,
+    );
     final bool canConfirm =
         !_loading &&
         !_loadingMore &&
         _error == null &&
         _listing != null &&
-        _hasValidTargetFsId;
+        _hasValidTargetFsId &&
+        invalidReason == null;
 
     return AlertDialog(
       key: const ValueKey<String>('transfer-target-picker-dialog'),
@@ -332,8 +422,11 @@ class _TransferTargetPickerDialogState
         vertical: 24,
       ),
       constraints: const BoxConstraints(maxWidth: 540),
-      icon: Icon(Icons.drive_file_move_outlined, color: palette.primary),
-      title: Text(s.transferTargetPickerTitle),
+      icon: Icon(
+        widget.icon ?? Icons.drive_file_move_outlined,
+        color: palette.primary,
+      ),
+      title: Text(widget.title ?? s.transferTargetPickerTitle),
       content: SizedBox(
         width: 480,
         child: Column(
@@ -357,6 +450,39 @@ class _TransferTargetPickerDialogState
                 ),
               ),
             ),
+            if (invalidReason != null) ...<Widget>[
+              const SizedBox(height: 6),
+              Container(
+                key: const ValueKey<String>('file-op-target-invalid'),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                decoration: BoxDecoration(
+                  color: palette.dangerSoft,
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Icon(
+                      Icons.block_rounded,
+                      size: 15,
+                      color: palette.danger,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        invalidReason,
+                        style: TextStyle(
+                          fontSize: 11.8,
+                          height: 1.4,
+                          fontWeight: FontWeight.w600,
+                          color: palette.danger,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 6),
             Container(
               key: const ValueKey<String>('transfer-target-picker-selection'),
@@ -666,7 +792,7 @@ class _TransferTargetPickerDialogState
                   ),
                 )
               : null,
-          child: Text(s.transferTargetPickerConfirm),
+          child: Text(widget.confirmLabel ?? s.transferTargetPickerConfirm),
         ),
       ],
     );

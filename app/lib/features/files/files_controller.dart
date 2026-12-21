@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models.dart';
 import '../../data/providers.dart';
+import '../../data/remote_paths.dart';
 import '../../data/repositories.dart';
 
 enum FilesLoadStatus { loading, ready, error }
@@ -123,6 +124,11 @@ final filesControllerProvider = NotifierProvider<FilesController, FilesState>(
 /// responses with a monotonically increasing request id.
 class FilesController extends Notifier<FilesState> {
   int _requestId = 0;
+  bool _cloudOperationBusy = false;
+
+  bool get cloudOperationBusy => _cloudOperationBusy;
+  bool get supportsCloudFileOperations =>
+      _repository is CloudFileOperationsRepository;
 
   @override
   FilesState build() {
@@ -182,13 +188,20 @@ class FilesController extends Notifier<FilesState> {
   // Loading
   // ---------------------------------------------------------------------------
 
-  Future<void> _loadDirectory(int requestId, String folderId) async {
+  Future<void> _loadDirectory(
+    int requestId,
+    String folderId, {
+    Set<String> keepSelectionIds = const <String>{},
+  }) async {
     try {
       final DirectoryListing listing = await _fetchDirectoryPage(
         folderId,
         page: 1,
       );
       if (!ref.mounted || requestId != _requestId) return;
+      final Set<String> loadedIds = listing.entries
+          .map((FileEntry entry) => entry.id)
+          .toSet();
       state = FilesState(
         folderId: listing.folderId,
         folderFsId: listing.fsId,
@@ -198,6 +211,7 @@ class FilesController extends Notifier<FilesState> {
         page: listing.page < 1 ? 1 : listing.page,
         total: listing.total,
         hasMore: listing.hasMore,
+        selectedIds: keepSelectionIds.where(loadedIds.contains).toSet(),
       );
     } catch (error) {
       if (!ref.mounted || requestId != _requestId) return;
@@ -215,14 +229,21 @@ class FilesController extends Notifier<FilesState> {
     }
   }
 
-  Future<void> _search(int requestId, String query) async {
+  Future<void> _search(
+    int requestId,
+    String query, {
+    Set<String> keepSelectionIds = const <String>{},
+  }) async {
     try {
       final FileSearchPage results = await _fetchSearchPage(query, page: 1);
       if (!ref.mounted || requestId != _requestId) return;
+      final Set<String> loadedIds = results.entries
+          .map((FileEntry entry) => entry.id)
+          .toSet();
       state = state.copyWith(
         status: FilesLoadStatus.ready,
         entries: results.entries,
-        selectedIds: const <String>{},
+        selectedIds: keepSelectionIds.where(loadedIds.contains).toSet(),
         clearError: true,
         page: results.page < 1 ? 1 : results.page,
         total: 0,
@@ -335,7 +356,7 @@ class FilesController extends Notifier<FilesState> {
   }
 
   /// Reloads the current view (folder listing or active search).
-  void refresh() {
+  void refresh({Set<String> keepSelectionIds = const <String>{}}) {
     final int requestId = ++_requestId;
     final bool searching = state.isSearching;
     final String query = state.query;
@@ -344,15 +365,19 @@ class FilesController extends Notifier<FilesState> {
       state.copyWith(
         status: FilesLoadStatus.loading,
         entries: const <FileEntry>[],
-        selectedIds: const <String>{},
+        selectedIds: keepSelectionIds,
         clearError: true,
       ),
     );
     Future<void>.microtask(() {
       if (searching) {
-        return _search(requestId, query);
+        return _search(requestId, query, keepSelectionIds: keepSelectionIds);
       }
-      return _loadDirectory(requestId, folderId);
+      return _loadDirectory(
+        requestId,
+        folderId,
+        keepSelectionIds: keepSelectionIds,
+      );
     });
   }
 
@@ -471,6 +496,96 @@ class FilesController extends Notifier<FilesState> {
 
   Future<void> deleteSelected() =>
       deleteEntries(state.selectedIds.toList(growable: false));
+
+  // ---------------------------------------------------------------------------
+  // Cloud-internal copy / move (requires CloudFileOperationsRepository)
+  // ---------------------------------------------------------------------------
+
+  Future<CloudFileOperationResult> copyEntries(
+    List<String> ids, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _cloudOperation(
+      CloudFileOperationKind.copy,
+      ids,
+      destPath: destPath,
+      policy: policy,
+    );
+  }
+
+  Future<CloudFileOperationResult> moveEntries(
+    List<String> ids, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _cloudOperation(
+      CloudFileOperationKind.move,
+      ids,
+      destPath: destPath,
+      policy: policy,
+    );
+  }
+
+  Future<CloudFileOperationResult> _cloudOperation(
+    CloudFileOperationKind kind,
+    List<String> ids, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) async {
+    final FilesRepository repository = _repository;
+    if (repository is! CloudFileOperationsRepository) {
+      throw const CoreException(
+        code: 'unsupported_operation',
+        message: '当前文件仓库不支持复制或移动操作',
+        retryable: false,
+      );
+    }
+    if (_cloudOperationBusy) {
+      throw const CoreException(
+        code: 'operation_busy',
+        message: '正在处理其他复制或移动操作，请稍候再试',
+        retryable: false,
+      );
+    }
+    final CloudFileOperationsRepository operations =
+        repository as CloudFileOperationsRepository;
+    final List<String> requested = List<String>.unmodifiable(ids);
+    final Map<String, String> idByPath = <String, String>{
+      for (final FileEntry entry in state.entries)
+        normalizeRemotePath(entry.path): entry.id,
+    };
+    _cloudOperationBusy = true;
+    try {
+      final CloudFileOperationResult result = kind == CloudFileOperationKind.copy
+          ? await operations.copyFiles(
+              requested,
+              destPath: destPath,
+              policy: policy,
+            )
+          : await operations.moveFiles(
+              requested,
+              destPath: destPath,
+              policy: policy,
+            );
+      if (!ref.mounted) return result;
+      if (result.succeeded > 0) {
+        // Keep only failed source ids selected after reload. All-conflict skip
+        // (succeeded == 0) does not refresh or clear the selection at all.
+        final Set<String> retainIds = <String>{};
+        for (final CloudFileFailedItem failed in result.failedItems) {
+          final String? id = idByPath[normalizeRemotePath(failed.from)];
+          if (id != null && requested.contains(id)) retainIds.add(id);
+        }
+        final Set<String> requestedIds = requested.map((String id) => id.trim()).toSet();
+        retainIds.retainWhere(requestedIds.contains);
+        refresh(keepSelectionIds: retainIds);
+      }
+      return result;
+    } finally {
+      _cloudOperationBusy = false;
+    }
+  }
 
   Future<void> createFolder(String name) async {
     await _repository.createFolder(state.folderId, name);

@@ -1,0 +1,187 @@
+name: Build Client Release (Windows + Android)
+
+# 直发版构建流水线：在 GitHub 托管 runner 上编译 Rust/Flutter，
+# 生成 Windows Inno 安装包与签名 Android Release APK，并上传为 Actions 附件。
+# 在 Actions 页面手动运行，或推送 v* tag 触发；不负责创建 GitHub Release。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-installer:
+    name: Windows installer (Flutter Release + Inno Setup)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter 3.44.6
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.6'
+          cache: true
+
+      - name: Set up Rust 1.87.0 (cargokit builds pcs_bridge)
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.87.0'
+
+      - name: Resolve Flutter dependencies
+        shell: pwsh
+        run: flutter pub get
+
+      - name: Build Windows release application
+        shell: pwsh
+        run: flutter build windows --release
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $found = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+          $fallback = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not $found -and -not (Test-Path -LiteralPath $fallback)) {
+            Write-Host 'Installing Inno Setup via Chocolatey...'
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package Windows installer
+        shell: pwsh
+        run: |
+          & powershell -ExecutionPolicy Bypass -File installer\build_installer.ps1 -SkipReleaseBuild
+          if ($LASTEXITCODE -ne 0) { throw 'build_installer.ps1 failed' }
+          $files = @(Get-ChildItem -LiteralPath build\installer -Filter 'BaiduPCS-Setup-*.exe' -File)
+          if ($files.Count -ne 1) { throw "Expected one installer, found $($files.Count)" }
+          $installer = $files[0]
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
+          $lines = @('{0}  {1}' -f $hash, $installer.Name)
+          $lines | Set-Content -LiteralPath (Join-Path $installer.DirectoryName 'SHA256SUMS.txt') -Encoding ASCII
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installer.FullName)
+          Write-Host "Installer: $($installer.Name) ($($installer.Length) bytes)"
+          Write-Host "FileVersion: $($info.FileVersionRaw) / ProductVersion: $($info.ProductVersionRaw)"
+          Write-Host "SHA256: $hash"
+          if (@(Get-ChildItem -LiteralPath build\installer -Filter '*.exe' -File).Count -ne 1) {
+            throw 'build/installer contains stale extra exe files'
+          }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            app/build/installer/BaiduPCS-Setup-*.exe
+            app/build/installer/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  android-apk:
+    name: Android signed release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter 3.44.6
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.6'
+          cache: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust 1.87.0 (cargokit builds Android pcs_bridge targets)
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.87.0'
+
+      - name: Verify Android SDK is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo 'ANDROID_HOME/ANDROID_SDK_ROOT is not set on this runner' >&2
+            exit 1
+          fi
+          echo "Android SDK: ${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}" | head -20
+
+      - name: Configure signing and build signed release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo 'Missing Android signing secrets (ANDROID_UPLOAD_KEYSTORE_BASE64 / ANDROID_UPLOAD_STORE_PASSWORD / ANDROID_UPLOAD_KEY_PASSWORD).' >&2
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          ALIAS="${ANDROID_KEY_ALIAS:-upload}"
+          cat > android/key.properties <<EOF
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ALIAS
+          storeFile=$KEYSTORE_PATH
+          EOF
+          chmod 600 android/key.properties
+          # Do not pass --no-pub here: the release plugin registrant must be
+          # regenerated without the dev integration_test plugin.
+          flutter pub get
+          flutter build apk --release
+
+      - name: Remove ephemeral signing configuration
+        if: always()
+        shell: bash
+        run: rm -f android/key.properties "$RUNNER_TEMP/upload-keystore.jks"
+
+      - name: Verify signature and prepare artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$APK"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT=$(find "$SDK/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "$APK"
+          "$BT/aapt2" dump permissions "$APK" | grep -E 'INTERNET|MANAGE_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE'
+          VERSION=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' pubspec.yaml | head -1)
+          if [ -z "$VERSION" ]; then echo 'Unable to parse pubspec version' >&2; exit 1; fi
+          mkdir -p dist
+          OUT="dist/BaiduPCS-android-${VERSION}-release.apk"
+          cp "$APK" "$OUT"
+          (cd dist && sha256sum "BaiduPCS-android-${VERSION}-release.apk" | awk '{print toupper($1) "  " $2}' > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload signed Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            app/dist/BaiduPCS-android-*-release.apk
+            app/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

@@ -39,6 +39,18 @@ typedef RenameFileCall =
       required BigInt id,
     });
 
+typedef CopyFilesCall =
+    Future<rust.FileOperationResultDto> Function({
+      required List<rust.FileOperationItemInput> items,
+      String? ondup,
+    });
+
+typedef MoveFilesCall =
+    Future<rust.FileOperationResultDto> Function({
+      required List<rust.FileOperationItemInput> items,
+      String? ondup,
+    });
+
 /// The set of generated FFI functions used by [FfiFilesRepository].
 ///
 /// Defaults point at the generated top-level functions. Unit tests inject a
@@ -50,6 +62,8 @@ class FfiFilesApi {
     this.createFolder = rust.createFolder,
     this.deleteFiles = rust.deleteFiles,
     this.renameFile = rust.renameFile,
+    this.copyFiles = rust.copyFiles,
+    this.moveFiles = rust.moveFiles,
   });
 
   final ListFilesCall listFiles;
@@ -57,6 +71,8 @@ class FfiFilesApi {
   final CreateFolderCall createFolder;
   final DeleteFilesCall deleteFiles;
   final RenameFileCall renameFile;
+  final CopyFilesCall copyFiles;
+  final MoveFilesCall moveFiles;
 }
 
 class _CachedNode {
@@ -100,7 +116,8 @@ class _FolderTarget {
 /// Pagination is exposed through [PagedFilesRepository]: pages are 1-based
 /// with a default size of 50. [listDirectory]/[search] are the page-1
 /// convenience APIs kept for [FilesRepository] compatibility.
-class FfiFilesRepository implements FilesRepository, PagedFilesRepository {
+class FfiFilesRepository
+    implements FilesRepository, PagedFilesRepository, CloudFileOperationsRepository {
   FfiFilesRepository({FfiFilesApi? api}) : _api = api ?? const FfiFilesApi();
 
   final FfiFilesApi _api;
@@ -202,6 +219,214 @@ class FfiFilesRepository implements FilesRepository, PagedFilesRepository {
       final _CachedNode? removed = _byFsId.remove(id);
       if (removed != null && _idByPath[removed.path] == id) {
         _idByPath.remove(removed.path);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // CloudFileOperationsRepository (copy/move remote items)
+  // ---------------------------------------------------------------------------
+
+  @override
+  Future<CloudFileOperationResult> copyFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _operateOnCloudFiles(
+      fileIds,
+      destPath: destPath,
+      policy: policy,
+      kind: CloudFileOperationKind.copy,
+    );
+  }
+
+  @override
+  Future<CloudFileOperationResult> moveFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _operateOnCloudFiles(
+      fileIds,
+      destPath: destPath,
+      policy: policy,
+      kind: CloudFileOperationKind.move,
+    );
+  }
+
+  Future<CloudFileOperationResult> _operateOnCloudFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+    required CloudFileOperationKind kind,
+  }) async {
+    final bool isCopy = kind == CloudFileOperationKind.copy;
+    // Empty selection is a local no-op: no cache lookup and no FFI call.
+    if (fileIds.isEmpty) {
+      return CloudFileOperationResult(
+        total: 0,
+        succeeded: 0,
+        failedItems: const <CloudFileFailedItem>[],
+        items: const <CloudFileOperationItem>[],
+        policy: policy,
+      );
+    }
+
+    // Resolve ALL ids before any FFI call. Dedupe trimmed ids preserving
+    // first-seen order; a missing/stale id throws with zero FFI side effects.
+    final List<_CachedNode> nodes = <_CachedNode>[];
+    final Set<String> seenIds = <String>{};
+    for (final String rawId in fileIds) {
+      final String id = rawId.trim();
+      if (!seenIds.add(id)) continue;
+      final _CachedNode? node = _byFsId[id];
+      if (node == null) {
+        throw const CoreException(
+          code: 'not_found',
+          message: '文件不存在或列表已过期，请刷新后重试',
+          retryable: false,
+        );
+      }
+      nodes.add(node);
+    }
+
+    final String dest = normalizeRemotePath(destPath);
+    final List<rust.FileOperationItemInput> inputs = <rust.FileOperationItemInput>[
+      for (final _CachedNode node in nodes)
+        rust.FileOperationItemInput(
+          path: node.path,
+          dest: dest,
+          newname: _baseName(node.path),
+        ),
+    ];
+    final rust.FileOperationResultDto raw = await guardFfi(
+      () => isCopy
+          ? _api.copyFiles(items: inputs, ondup: policy.ondup)
+          : _api.moveFiles(items: inputs, ondup: policy.ondup),
+    );
+    final CloudFileOperationResult result = _mapOperationResult(
+      raw,
+      inputCount: nodes.length,
+      policy: policy,
+      isCopy: isCopy,
+    );
+    if (!isCopy) {
+      _updateCacheAfterMove(
+        nodes: nodes,
+        raw: raw,
+        result: result,
+      );
+    }
+    return result;
+  }
+
+  static String _baseName(String normalizedPath) {
+    final int slash = normalizedPath.lastIndexOf('/');
+    return slash < 0 ? normalizedPath : normalizedPath.substring(slash + 1);
+  }
+
+  CloudFileOperationResult _mapOperationResult(
+    rust.FileOperationResultDto raw, {
+    required int inputCount,
+    required CloudFileConflictPolicy policy,
+    required bool isCopy,
+  }) {
+    final String kind = raw.kind.trim().toLowerCase();
+    final List<CloudFileFailedItem> failed = List<CloudFileFailedItem>.unmodifiable(
+      <CloudFileFailedItem>[
+        for (final rust.FileOperationFailedItemDto item in raw.failedItems)
+          CloudFileFailedItem(
+            from: item.from,
+            to: item.to,
+            errorCode: item.errorCode,
+            isDir: item.isDir,
+          ),
+      ],
+    );
+    final String fallbackMessage = isCopy ? '复制失败' : '移动失败';
+    final String rawMessage = raw.message?.trim() ?? '';
+    if (kind != 'success' && kind != 'failed') {
+      throw CoreException(
+        code: isCopy ? 'copy_failed' : 'move_failed',
+        message: rawMessage.isEmpty ? fallbackMessage : rawMessage,
+        retryable: false,
+      );
+    }
+    if (failed.isEmpty && kind == 'failed') {
+      throw CoreException(
+        code: isCopy ? 'copy_failed' : 'move_failed',
+        message: rawMessage.isEmpty ? fallbackMessage : rawMessage,
+        retryable: false,
+      );
+    }
+    final int total = raw.total > 0 ? raw.total : inputCount;
+    int succeeded;
+    if (failed.isEmpty) {
+      // Success with no failed items: all total items completed.
+      succeeded = total < 0 ? 0 : total;
+    } else {
+      // Partial/failure details: unlisted items default to success; clamp.
+      succeeded = total - failed.length;
+      if (succeeded < 0) succeeded = 0;
+      if (succeeded > total) succeeded = total;
+    }
+    final List<CloudFileOperationItem> items =
+        List<CloudFileOperationItem>.unmodifiable(<CloudFileOperationItem>[
+          for (final rust.FileOperationItemRefDto ref in raw.items)
+            CloudFileOperationItem(from: ref.from, to: ref.to),
+        ]);
+    return CloudFileOperationResult(
+      total: total < 0 ? 0 : total,
+      succeeded: succeeded,
+      failedItems: failed,
+      items: items,
+      message: raw.message,
+      errno: raw.errno,
+      taskErrno: raw.taskErrno,
+      stillRunning: raw.stillRunning,
+      policy: policy,
+    );
+  }
+
+  void _updateCacheAfterMove({
+    required List<_CachedNode> nodes,
+    required rust.FileOperationResultDto raw,
+    required CloudFileOperationResult result,
+  }) {
+    // Failed source paths must stay cached so a retry can still resolve them.
+    final List<String> failedPaths = <String>[
+      for (final CloudFileFailedItem failed in result.failedItems)
+        normalizeRemotePath(failed.from),
+    ];
+    bool isFailedSource(_CachedNode node) => failedPaths.any(
+      (String failed) =>
+          failed == node.path || failed.startsWith('${node.path}/'),
+    );
+
+    for (final rust.FileOperationItemRefDto ref in raw.items) {
+      final String from = normalizeRemotePath(ref.from);
+      final String to = normalizeRemotePath(ref.to);
+      if (from == to) continue;
+      if (failedPaths.any(
+        (String failed) => failed == from || from.startsWith('$failed/'),
+      )) {
+        continue;
+      }
+      final _CachedNode? destinationNode = _byFsId[_idByPath[to]];
+      if (destinationNode != null &&
+          destinationNode.path == to &&
+          !(to == from || to.startsWith('$from/'))) {
+        // Overwritten destination ids are no longer valid.
+        _evictCachedSubtree(destinationNode);
+      }
+      _moveCachedSubtree(from, to);
+    }
+    if (raw.items.isEmpty) {
+      // No server-confirmed from→to pairs: evict only non-failed moved sources
+      // so stale ids cannot be reused; failed sources remain retryable.
+      for (final _CachedNode node in nodes) {
+        if (!isFailedSource(node)) _evictCachedSubtree(node);
       }
     }
   }

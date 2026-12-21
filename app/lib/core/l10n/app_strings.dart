@@ -2543,6 +2543,133 @@ class AppStrings {
   );
 
   // ---------------------------------------------------------------------------
+  // Cloud file copy / move
+  // ---------------------------------------------------------------------------
+  String get fileOpCopyAction => _t('复制到…', 'Copy to…');
+  String get fileOpMoveAction => _t('移动到…', 'Move to…');
+  String get fileOpCopyShort => _t('复制', 'Copy');
+  String get fileOpMoveShort => _t('移动', 'Move');
+  String get fileOpCopyTargetTitle =>
+      _t('选择复制目标文件夹', 'Choose copy destination folder');
+  String get fileOpMoveTargetTitle =>
+      _t('选择移动目标文件夹', 'Choose move destination folder');
+  String get fileOpTargetConfirmLabel => _t('选择此文件夹', 'Choose this folder');
+  String get fileOpTargetSameParentCopy => _t(
+    '不能复制到原文件夹，请选择其他目标文件夹',
+    'Cannot copy into the original folder; choose another destination',
+  );
+  String get fileOpTargetSameParentMove => _t(
+    '不能移动到原文件夹，请选择其他目标文件夹',
+    'Cannot move into the original folder; choose another destination',
+  );
+  String get fileOpTargetCopyIntoSelf => _t(
+    '不能复制到所选文件夹自身或其子目录',
+    'Cannot copy a folder into itself or one of its subfolders',
+  );
+  String get fileOpTargetMoveIntoSelf => _t(
+    '不能移动到所选文件夹自身或其子目录',
+    'Cannot move a folder into itself or one of its subfolders',
+  );
+  String fileOpCopyDialogTitle(String target) =>
+      _t('复制到 $target', 'Copy to $target');
+  String fileOpMoveDialogTitle(String target) =>
+      _t('移动到 $target', 'Move to $target');
+  String fileOpSourcesLabel(int count) =>
+      _t('源项目（$count 项）', 'Source items ($count)');
+  String get fileOpTargetLabel => _t('目标文件夹', 'Destination folder');
+  String get fileOpConflictPolicyTitle => _t('同名冲突处理', 'Name conflict handling');
+  String get fileOpPolicyKeepBoth => _t('保留两者', 'Keep both');
+  String get fileOpPolicyKeepBothDesc => _t(
+    '自动为副本生成不冲突的名称（如 文件(1).pdf / 文件夹(1)）',
+    'Automatically give the incoming copy a unique name (e.g. file(1).pdf / folder(1))',
+  );
+  String get fileOpPolicySkipExisting => _t('跳过同名项', 'Skip existing');
+  String get fileOpPolicySkipExistingDesc => _t(
+    '目标目录已有的同名项保持不动，其余项目照常处理',
+    'Leave existing same-name target items untouched and process the rest',
+  );
+  String get fileOpPolicyOverwrite => _t('覆盖同名项', 'Overwrite existing');
+  String get fileOpPolicyOverwriteDesc => _t(
+    '用源项目替换目标目录中的同名项',
+    'Replace same-name items in the destination with the source items',
+  );
+  String get fileOpOverwriteWarning => _t(
+    '覆盖后不可恢复：同名文件将被源文件替换；同名文件夹会被整个替换（不是合并），目标文件夹内原有内容将丢失。',
+    'Overwriting cannot be undone: same-name files are replaced by the source files; a same-name folder is replaced entirely (not merged), so its existing contents are lost.',
+  );
+  String get fileOpCopyConfirm => _t('确认复制', 'Copy now');
+  String get fileOpMoveConfirm => _t('确认移动', 'Move now');
+  String get fileOpCopying => _t('正在复制…', 'Copying…');
+  String get fileOpMoving => _t('正在移动…', 'Moving…');
+  String fileOpCopySuccess(int count, String target) =>
+      _t('已复制 $count 项到 $target', 'Copied $count item(s) to $target');
+  String fileOpMoveSuccess(int count, String target) =>
+      _t('已移动 $count 项到 $target', 'Moved $count item(s) to $target');
+  String fileOpAllConflicts(int count) => _t(
+    '目标目录已有同名项，已跳过 $count 项',
+    'Same-name items already exist in the destination; skipped $count item(s)',
+  );
+  String fileOpPartialCopy(int succeeded, int failed, String detail) => _t(
+    '已复制 $succeeded 项，$failed 项未完成（$detail）',
+    'Copied $succeeded item(s); $failed not completed ($detail)',
+  );
+  String fileOpPartialMove(int succeeded, int failed, String detail) => _t(
+    '已移动 $succeeded 项，$failed 项未完成（$detail）',
+    'Moved $succeeded item(s); $failed not completed ($detail)',
+  );
+  String fileOpAllCopyFailed(int failed, String detail) => _t(
+    '复制失败，$failed 项未完成（$detail）',
+    'Copy failed; $failed item(s) not completed ($detail)',
+  );
+  String fileOpAllMoveFailed(int failed, String detail) => _t(
+    '移动失败，$failed 项未完成（$detail）',
+    'Move failed; $failed item(s) not completed ($detail)',
+  );
+  String get fileOpDetailNameConflict => _t('同名冲突', 'name conflict');
+  String fileOpDetailMixedConflicts(int count, String codes) => _t(
+    '同名冲突 $count 项，其余错误码 $codes',
+    '$count name conflict(s); other error code(s) $codes',
+  );
+  String fileOpDetailErrorCodes(String codes) =>
+      _t('错误码 $codes', 'error code(s) $codes');
+  String fileOpStillRunningCopy(int succeeded, int failed) {
+    if (succeeded <= 0 && failed <= 0) {
+      return _t(
+        '复制任务仍在后台处理，请稍后刷新查看',
+        'Copy is still running in the background; refresh later to check',
+      );
+    }
+    if (failed > 0) {
+      return _t(
+        '已复制 $succeeded 项，$failed 项未完成，后台仍在处理剩余项目',
+        'Copied $succeeded item(s); $failed not completed; the rest is still running in the background',
+      );
+    }
+    return _t(
+      '已复制 $succeeded 项，后台仍在处理剩余项目',
+      'Copied $succeeded item(s); the rest is still running in the background',
+    );
+  }
+  String fileOpStillRunningMove(int succeeded, int failed) {
+    if (succeeded <= 0 && failed <= 0) {
+      return _t(
+        '移动任务仍在后台处理，请稍后刷新查看',
+        'Move is still running in the background; refresh later to check',
+      );
+    }
+    if (failed > 0) {
+      return _t(
+        '已移动 $succeeded 项，$failed 项未完成，后台仍在处理剩余项目',
+        'Moved $succeeded item(s); $failed not completed; the rest is still running in the background',
+      );
+    }
+    return _t(
+      '已移动 $succeeded 项，后台仍在处理剩余项目',
+      'Moved $succeeded item(s); the rest is still running in the background',
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Not found
   // ---------------------------------------------------------------------------
   String get notFoundTitle => _t('页面不存在', 'Page not found');

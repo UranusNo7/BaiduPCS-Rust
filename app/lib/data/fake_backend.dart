@@ -40,6 +40,7 @@ class FakeBackend
     implements
         FilesRepository,
         PagedFilesRepository,
+        CloudFileOperationsRepository,
         BatchUploadsRepository,
         BatchDownloadsRepository {
   FakeBackend({
@@ -171,6 +172,30 @@ class FakeBackend
   listDirectoryPageHistory = <({String folderId, int page, int pageSize})>[];
   final List<({String query, int page, int num})> searchPageHistory =
       <({String query, int page, int num})>[];
+
+  /// Recorded cloud copy/move calls (kind, raw ids, raw dest path, policy).
+  final List<
+    ({
+      CloudFileOperationKind kind,
+      List<String> fileIds,
+      String destPath,
+      CloudFileConflictPolicy policy,
+    })
+  >
+  fileOperationCalls =
+      <
+        ({
+          CloudFileOperationKind kind,
+          List<String> fileIds,
+          String destPath,
+          CloudFileConflictPolicy policy,
+        })
+      >[];
+
+  /// Optional test hooks: a scripted error is thrown after recording the call
+  /// (before any mutation); a gate holds the call pending without timers.
+  CoreException? fileOperationError;
+  Completer<void>? fileOperationGate;
 
   // ---------------------------------------------------------------------------
   // Shared helpers
@@ -429,6 +454,290 @@ class FakeBackend
         modifiedAt: DateTime.now(),
       ),
     );
+  }
+
+  @override
+  Future<CloudFileOperationResult> copyFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _operateCloudFiles(
+      fileIds,
+      destPath: destPath,
+      policy: policy,
+      kind: CloudFileOperationKind.copy,
+    );
+  }
+
+  @override
+  Future<CloudFileOperationResult> moveFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) {
+    return _operateCloudFiles(
+      fileIds,
+      destPath: destPath,
+      policy: policy,
+      kind: CloudFileOperationKind.move,
+    );
+  }
+
+  Future<CloudFileOperationResult> _operateCloudFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+    required CloudFileOperationKind kind,
+  }) async {
+    final bool isCopy = kind == CloudFileOperationKind.copy;
+    fileOperationCalls.add((
+      kind: kind,
+      fileIds: List<String>.unmodifiable(fileIds),
+      destPath: destPath,
+      policy: policy,
+    ));
+    await _delay();
+    _ensureReady();
+    final CoreException? scripted = fileOperationError;
+    if (scripted != null) throw scripted;
+    final Completer<void>? gate = fileOperationGate;
+    if (gate != null) await gate.future;
+
+    if (fileIds.isEmpty) {
+      return CloudFileOperationResult(
+        total: 0,
+        succeeded: 0,
+        failedItems: const <CloudFileFailedItem>[],
+        policy: policy,
+      );
+    }
+
+    final String normalizedDest = normalizeRemotePath(destPath);
+    final _StoredNode? destFolder = normalizedDest == '/'
+        ? null
+        : _findFolderByPath(normalizedDest);
+    if (normalizedDest != '/' && destFolder == null) {
+      throw const CoreException(
+        code: 'not_found',
+        message: '目标文件夹不存在或已被删除，请刷新后重试',
+        retryable: false,
+      );
+    }
+    final String destParentId = normalizedDest == '/' ? 'root' : destFolder!.id;
+
+    // Resolve sources (dedupe id preserving order) before any mutation.
+    final List<_StoredNode> sources = <_StoredNode>[];
+    final Set<String> seenIds = <String>{};
+    for (final String rawId in fileIds) {
+      final String id = rawId.trim();
+      if (!seenIds.add(id)) continue;
+      final _StoredNode? source = _findNode(id);
+      if (source == null) {
+        throw const CoreException(
+          code: 'not_found',
+          message: '项目不存在或已被删除',
+          retryable: false,
+        );
+      }
+      sources.add(source);
+    }
+
+    final String operationWord = isCopy ? '复制' : '移动';
+    for (final _StoredNode source in sources) {
+      if (source.parentId == destParentId) {
+        throw CoreException(
+          code: 'invalid_argument',
+          message: '不能$operationWord到原文件夹，请选择其他目标文件夹',
+          retryable: false,
+        );
+      }
+      if (source.isFolder && destFolder != null) {
+        String? cursor = destFolder.id;
+        while (cursor != null && cursor != 'root') {
+          if (cursor == source.id) {
+            throw CoreException(
+              code: 'invalid_argument',
+              message: isCopy
+                  ? '不能复制文件夹到自身或其子文件夹'
+                  : '不能移动文件夹到自身或其子文件夹',
+              retryable: false,
+            );
+          }
+          cursor = _findNode(cursor)?.parentId;
+        }
+      }
+      if (policy == CloudFileConflictPolicy.overwrite) {
+        final _StoredNode? existing = _findConflictChild(
+          destParentId,
+          source.name,
+        );
+        if (existing != null && _isSelfOrAncestor(existing, source)) {
+          throw const CoreException(
+            code: 'invalid_argument',
+            message: '不能覆盖包含源项目的同名文件夹，请重新选择目标',
+            retryable: false,
+          );
+        }
+      }
+    }
+
+    final Map<String, String> originalPaths = <String, String>{
+      for (final _StoredNode source in sources) source.id: _pathOf(source),
+    };
+    final List<CloudFileOperationItem> items = <CloudFileOperationItem>[];
+    final List<CloudFileFailedItem> failedItems = <CloudFileFailedItem>[];
+
+    for (final _StoredNode source in sources) {
+      final String fromPath = originalPaths[source.id]!;
+      final String intendedTo = remoteChildPath(normalizedDest, source.name);
+      _StoredNode? conflict = _findConflictChild(destParentId, source.name);
+      if (conflict != null && policy == CloudFileConflictPolicy.skipExisting) {
+        failedItems.add(
+          CloudFileFailedItem(
+            from: fromPath,
+            to: intendedTo,
+            errorCode: -8,
+            isDir: source.isFolder,
+          ),
+        );
+        continue;
+      }
+      if (conflict != null && policy == CloudFileConflictPolicy.overwrite) {
+        _removeSubtree(conflict.id);
+        conflict = null;
+      }
+      String targetName = source.name;
+      if (policy == CloudFileConflictPolicy.keepBoth) {
+        targetName = _uniqueChildName(
+          destParentId,
+          source.name,
+          isFolder: source.isFolder,
+        );
+      }
+      String toPath;
+      if (isCopy) {
+        final String cloneId = _cloneSubtree(
+          source,
+          parentId: destParentId,
+          name: targetName,
+        );
+        toPath = _pathOf(_findNode(cloneId)!);
+      } else {
+        source.parentId = destParentId;
+        source.name = targetName;
+        toPath = _pathOf(source);
+      }
+      items.add(CloudFileOperationItem(from: fromPath, to: toPath));
+    }
+
+    final int total = sources.length;
+    final int succeeded = items.length;
+    final String? message = failedItems.isEmpty
+        ? null
+        : (succeeded == 0 ? '目标目录已有同名项' : '部分项目未完成');
+    return CloudFileOperationResult(
+      total: total,
+      succeeded: succeeded,
+      failedItems: List<CloudFileFailedItem>.unmodifiable(failedItems),
+      items: List<CloudFileOperationItem>.unmodifiable(items),
+      message: message,
+      policy: policy,
+    );
+  }
+
+  _StoredNode? _findFolderByPath(String normalizedPath) {
+    for (final _StoredNode node in _nodes) {
+      if (node.isFolder && _pathOf(node) == normalizedPath) return node;
+    }
+    return null;
+  }
+
+  _StoredNode? _findConflictChild(String parentId, String name) {
+    final String needle = name.toLowerCase();
+    for (final _StoredNode node in _nodes) {
+      if (node.parentId == parentId && node.name.toLowerCase() == needle) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  bool _isSelfOrAncestor(_StoredNode ancestor, _StoredNode node) {
+    String? cursor = node.id;
+    while (cursor != null && cursor != 'root') {
+      if (cursor == ancestor.id) return true;
+      cursor = _findNode(cursor)?.parentId;
+    }
+    return false;
+  }
+
+  void _removeSubtree(String id) {
+    final Set<String> doomed = <String>{};
+    void collect(String current) {
+      final _StoredNode? node = _findNode(current);
+      if (node == null || !doomed.add(current)) return;
+      if (node.isFolder) {
+        for (final _StoredNode child
+            in _nodes.where((_StoredNode n) => n.parentId == current).toList()) {
+          collect(child.id);
+        }
+      }
+    }
+    collect(id);
+    _nodes.removeWhere((_StoredNode node) => doomed.contains(node.id));
+  }
+
+  String _uniqueChildName(
+    String parentId,
+    String desired, {
+    required bool isFolder,
+  }) {
+    final Set<String> used = _nodes
+        .where((_StoredNode node) => node.parentId == parentId)
+        .map((_StoredNode node) => node.name.toLowerCase())
+        .toSet();
+    if (!used.contains(desired.toLowerCase())) return desired;
+    String base = desired;
+    String extension = '';
+    if (!isFolder) {
+      final int dot = desired.lastIndexOf('.');
+      if (dot > 0 && dot < desired.length - 1) {
+        base = desired.substring(0, dot);
+        extension = desired.substring(dot);
+      }
+    }
+    for (int index = 1; ; index++) {
+      final String candidate = '$base($index)$extension';
+      if (!used.contains(candidate.toLowerCase())) return candidate;
+    }
+  }
+
+  String _cloneSubtree(
+    _StoredNode source, {
+    required String parentId,
+    required String name,
+  }) {
+    final String newId = source.isFolder
+        ? 'folder-copy-${_nextId++}'
+        : 'file-copy-${_nextId++}';
+    _nodes.add(
+      _StoredNode(
+        id: newId,
+        parentId: parentId,
+        name: name,
+        kind: source.kind,
+        size: source.size,
+        modifiedAt: source.modifiedAt,
+      ),
+    );
+    final List<_StoredNode> children = _nodes
+        .where((_StoredNode node) => node.parentId == source.id)
+        .toList(growable: false);
+    for (final _StoredNode child in children) {
+      _cloneSubtree(child, parentId: newId, name: child.name);
+    }
+    return newId;
   }
 
   _StoredNode? _findNode(String id) {
@@ -1128,7 +1437,7 @@ class _StoredNode {
   });
 
   final String id;
-  final String parentId;
+  String parentId;
   String name;
   final FileKind kind;
   final int size;

@@ -73,6 +73,24 @@ abstract interface class PagedFilesRepository {
   });
 }
 
+/// Optional capability for copying/moving existing cloud items to another
+/// cloud folder (never a local file operation). Kept separate from
+/// [FilesRepository] so legacy test doubles/fakes without write support keep
+/// compiling and the UI can feature-detect it.
+abstract interface class CloudFileOperationsRepository {
+  Future<CloudFileOperationResult> copyFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  });
+
+  Future<CloudFileOperationResult> moveFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  });
+}
+
 abstract interface class TransfersRepository {
   Future<List<TransferTask>> list(TransferKind kind);
 

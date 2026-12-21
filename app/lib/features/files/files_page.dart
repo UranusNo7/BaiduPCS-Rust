@@ -23,13 +23,15 @@ import '../transfers/transfers_controller.dart';
 import '../transfers/transfer_jobs_controller.dart';
 import '../transfers/upload_scan_controller.dart';
 import 'files_controller.dart';
+import 'file_operation_dialogs.dart';
 import 'transfer_dialog.dart';
+import 'transfer_target_picker.dart';
 import 'upload_drop_target.dart';
 import 'upload_file_picker.dart';
 import 'widgets/file_row.dart';
 import 'widgets/file_side_panel.dart';
 
-enum _FileAction { open, download, share, rename, delete }
+enum _FileAction { open, download, share, copyTo, moveTo, rename, delete }
 
 enum _UploadSource { files, folder }
 
@@ -55,6 +57,7 @@ class _FilesPageState extends ConsumerState<FilesPage> {
   bool _dropHovering = false;
   bool _shareOpen = false;
   bool _transferOpen = false;
+  bool _fileOperationBusy = false;
   _UploadOptions _uploadOptions = const _UploadOptions();
 
   FilesController get _controller => ref.read(filesControllerProvider.notifier);
@@ -250,6 +253,8 @@ class _FilesPageState extends ConsumerState<FilesPage> {
       Rect.fromPoints(globalPosition, globalPosition),
       Offset.zero & overlay.size,
     );
+    final bool canOperate =
+        ref.read(filesRepositoryProvider) is CloudFileOperationsRepository;
 
     final _FileAction? action = await showMenu<_FileAction>(
       context: context,
@@ -276,6 +281,22 @@ class _FilesPageState extends ConsumerState<FilesPage> {
           s.actionShare,
           palette,
         ),
+        if (canOperate) ...<PopupMenuEntry<_FileAction>>[
+          _menuItem(
+            _FileAction.copyTo,
+            Icons.copy_all_rounded,
+            s.fileOpCopyAction,
+            palette,
+            enabled: !_fileOperationBusy,
+          ),
+          _menuItem(
+            _FileAction.moveTo,
+            Icons.drive_file_move_outlined,
+            s.fileOpMoveAction,
+            palette,
+            enabled: !_fileOperationBusy,
+          ),
+        ],
         _menuItem(
           _FileAction.rename,
           Icons.drive_file_rename_outline_rounded,
@@ -301,6 +322,18 @@ class _FilesPageState extends ConsumerState<FilesPage> {
         await _downloadEntries(context, <FileEntry>[entry]);
       case _FileAction.share:
         await _shareEntries(context, <FileEntry>[entry]);
+      case _FileAction.copyTo:
+        await _beginFileOperation(
+          context,
+          <FileEntry>[entry],
+          CloudFileOperationKind.copy,
+        );
+      case _FileAction.moveTo:
+        await _beginFileOperation(
+          context,
+          <FileEntry>[entry],
+          CloudFileOperationKind.move,
+        );
       case _FileAction.rename:
         await _renameEntry(context, entry);
       case _FileAction.delete:
@@ -314,9 +347,12 @@ class _FilesPageState extends ConsumerState<FilesPage> {
     String label,
     AppPalette palette, {
     Color? color,
+    bool enabled = true,
   }) {
     return PopupMenuItem<_FileAction>(
       value: value,
+      key: ValueKey<String>('files-context-${value.name}'),
+      enabled: enabled,
       height: 38,
       padding: const EdgeInsets.symmetric(horizontal: 10),
       child: Row(
@@ -843,6 +879,137 @@ class _FilesPageState extends ConsumerState<FilesPage> {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Cloud-internal copy / move
+  // ---------------------------------------------------------------------------
+
+  List<FileEntry> _snapshotFileOperationSources(Iterable<FileEntry> sources) {
+    final List<FileEntry> snapshot = <FileEntry>[];
+    final Set<String> seen = <String>{};
+    for (final FileEntry entry in sources) {
+      if (seen.add(entry.id)) snapshot.add(entry);
+    }
+    return List<FileEntry>.unmodifiable(snapshot);
+  }
+
+  Future<void> _beginFileOperation(
+    BuildContext context,
+    List<FileEntry> rawSources,
+    CloudFileOperationKind kind,
+  ) async {
+    if (_fileOperationBusy) return;
+    final List<FileEntry> sources = _snapshotFileOperationSources(rawSources);
+    if (sources.isEmpty) return;
+    final FilesRepository repository = ref.read(filesRepositoryProvider);
+    if (repository is! CloudFileOperationsRepository) return;
+    if (!mounted) return;
+    final AppStrings s = AppStrings.of(context);
+    final List<String> ids = sources
+        .map((FileEntry entry) => entry.id)
+        .toList(growable: false);
+    final bool isCopy = kind == CloudFileOperationKind.copy;
+    setState(() => _fileOperationBusy = true);
+    try {
+      final FilesState current = ref.read(filesControllerProvider);
+      final String currentPath = current.breadcrumbs.isEmpty
+          ? '/'
+          : normalizeRemotePath(
+              '/${current.breadcrumbs.map((FolderCrumb crumb) => crumb.name).join('/')}',
+            );
+      final int currentFsId = current.folderFsId != 0
+          ? current.folderFsId
+          : (current.folderId == FilesRepository.rootFolderId ||
+                    current.folderId == '/'
+                ? 0
+                : (int.tryParse(current.folderId) ?? 0));
+      final TransferTargetSelection? target = await showTransferTargetPicker(
+        context,
+        repository: repository,
+        initialPath: currentPath,
+        initialFsId: currentFsId,
+        initialFolderId: current.folderId,
+        initialBreadcrumbs: current.breadcrumbs,
+        startAtInitial: true,
+        title: isCopy ? s.fileOpCopyTargetTitle : s.fileOpMoveTargetTitle,
+        icon: isCopy ? Icons.copy_all_rounded : Icons.drive_file_move_outlined,
+        confirmLabel: s.fileOpTargetConfirmLabel,
+        destinationValidator: (String targetPath) =>
+            fileOperationDestinationError(
+              sources: sources,
+              targetPath: targetPath,
+              kind: kind,
+              s: s,
+            ),
+      );
+      if (target == null || !mounted || !context.mounted) return;
+      final CloudFileOperationResult? result =
+          await showDialog<CloudFileOperationResult>(
+            context: context,
+            barrierDismissible: false,
+            builder: (BuildContext dialogContext) => FileOperationConfirmDialog(
+              kind: kind,
+              sources: sources,
+              targetPath: target.path,
+              onConfirm: (CloudFileConflictPolicy policy) =>
+                  _runFileOperation(
+                    context,
+                    ids,
+                    kind,
+                    target.path,
+                    policy,
+                    s,
+                  ),
+            ),
+          );
+      if (result == null || !mounted || !context.mounted) return;
+      AppSnackBar.show(
+        context,
+        fileOperationFeedbackMessage(
+          result: result,
+          kind: kind,
+          targetPath: target.path,
+          s: s,
+        ),
+        isError: result.failedItems.isNotEmpty,
+      );
+    } finally {
+      if (mounted) setState(() => _fileOperationBusy = false);
+    }
+  }
+
+  Future<CloudFileOperationResult> _runFileOperation(
+    BuildContext pageContext,
+    List<String> ids,
+    CloudFileOperationKind kind,
+    String destPath,
+    CloudFileConflictPolicy policy,
+    AppStrings s,
+  ) async {
+    try {
+      return kind == CloudFileOperationKind.copy
+          ? await _controller.copyEntries(
+              ids,
+              destPath: destPath,
+              policy: policy,
+            )
+          : await _controller.moveEntries(
+              ids,
+              destPath: destPath,
+              policy: policy,
+            );
+    } on CoreException catch (error) {
+      if (mounted && pageContext.mounted) {
+        AppSnackBar.show(pageContext, _messageFor(error, s), isError: true);
+      }
+      rethrow;
+    } catch (_) {
+      if (mounted && pageContext.mounted) {
+        AppSnackBar.show(pageContext, s.genericError, isError: true);
+      }
+      rethrow;
+    }
+  }
+
   Future<void> _createFolder(BuildContext context) async {
     final AppStrings s = AppStrings.of(context);
     final String? name = await showDialog<String>(
@@ -1056,6 +1223,8 @@ class _FilesPageState extends ConsumerState<FilesPage> {
   Widget _buildPanel(BuildContext context, FilesState state, bool desktop) {
     final AppPalette palette = context.palette;
     final bool hasSelection = state.selectedIds.isNotEmpty;
+    final bool canOperate =
+        ref.read(filesRepositoryProvider) is CloudFileOperationsRepository;
 
     final Widget searchField = _SearchField(
       searchController: _searchController,
@@ -1156,6 +1325,18 @@ class _FilesPageState extends ConsumerState<FilesPage> {
               onDownload: () => _downloadSelected(context),
               onShare: () => _shareSelected(context),
               onDelete: () => _deleteSelected(context),
+              showFileOperations: canOperate,
+              operationBusy: _fileOperationBusy,
+              onCopy: () => _beginFileOperation(
+                context,
+                ref.read(filesControllerProvider).selectedEntries,
+                CloudFileOperationKind.copy,
+              ),
+              onMove: () => _beginFileOperation(
+                context,
+                ref.read(filesControllerProvider).selectedEntries,
+                CloudFileOperationKind.move,
+              ),
               onClear: () {
                 _anchorIndex = null;
                 _controller.clearSelection();
@@ -1179,6 +1360,8 @@ class _FilesPageState extends ConsumerState<FilesPage> {
     final AppPalette palette = context.palette;
     final bool hasSelection = state.selectedIds.isNotEmpty;
     final bool canRename = state.selectedIds.length == 1;
+    final bool canOperate =
+        ref.read(filesRepositoryProvider) is CloudFileOperationsRepository;
 
     final ButtonStyle compactTonal = FilledButton.styleFrom(
       minimumSize: const Size(0, 32),
@@ -1264,6 +1447,36 @@ class _FilesPageState extends ConsumerState<FilesPage> {
             label: Text(s.actionShare),
             style: compactText,
           ),
+          if (canOperate) ...<Widget>[
+            const SizedBox(width: 2),
+            TextButton.icon(
+              key: const ValueKey<String>('files-toolbar-copy'),
+              onPressed: hasSelection && !_fileOperationBusy
+                  ? () => _beginFileOperation(
+                      context,
+                      ref.read(filesControllerProvider).selectedEntries,
+                      CloudFileOperationKind.copy,
+                    )
+                  : null,
+              icon: const Icon(Icons.copy_all_rounded, size: 16),
+              label: Text(s.fileOpCopyShort),
+              style: compactText,
+            ),
+            const SizedBox(width: 2),
+            TextButton.icon(
+              key: const ValueKey<String>('files-toolbar-move'),
+              onPressed: hasSelection && !_fileOperationBusy
+                  ? () => _beginFileOperation(
+                      context,
+                      ref.read(filesControllerProvider).selectedEntries,
+                      CloudFileOperationKind.move,
+                    )
+                  : null,
+              icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+              label: Text(s.fileOpMoveShort),
+              style: compactText,
+            ),
+          ],
           const SizedBox(width: 2),
           TextButton.icon(
             key: const ValueKey<String>('files-toolbar-rename'),
@@ -2456,6 +2669,10 @@ class _MobileSelectionBar extends StatelessWidget {
     required this.onShare,
     required this.onDelete,
     required this.onClear,
+    this.showFileOperations = false,
+    this.operationBusy = false,
+    this.onCopy,
+    this.onMove,
   });
 
   final int selectedCount;
@@ -2463,6 +2680,78 @@ class _MobileSelectionBar extends StatelessWidget {
   final VoidCallback onShare;
   final VoidCallback onDelete;
   final VoidCallback onClear;
+  final bool showFileOperations;
+  final bool operationBusy;
+  final VoidCallback? onCopy;
+  final VoidCallback? onMove;
+
+  Widget _actionButton(
+    BuildContext context,
+    AppPalette palette, {
+    required Key buttonKey,
+    required IconData icon,
+    required String label,
+    required VoidCallback? onPressed,
+    Color? foreground,
+    bool tonal = false,
+  }) {
+    final Color color = foreground ?? palette.primary;
+    final Widget content = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Icon(icon, size: 16, color: onPressed == null
+            ? palette.textTertiary.withValues(alpha: 0.45)
+            : color),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: onPressed == null
+                ? palette.textTertiary.withValues(alpha: 0.45)
+                : color,
+          ),
+        ),
+      ],
+    );
+    final RoundedRectangleBorder shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(10),
+    );
+    if (tonal) {
+      return FilledButton(
+        key: buttonKey,
+        onPressed: onPressed,
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 36),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          backgroundColor: palette.primarySoft,
+          foregroundColor: palette.primary,
+          disabledBackgroundColor: palette.surfaceSubtle,
+          disabledForegroundColor: palette.textTertiary.withValues(alpha: 0.45),
+          shape: shape,
+        ),
+        child: content,
+      );
+    }
+    return OutlinedButton(
+      key: buttonKey,
+      onPressed: onPressed,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: color,
+        disabledForegroundColor: palette.textTertiary.withValues(alpha: 0.45),
+        side: BorderSide(color: palette.border),
+        shape: shape,
+      ),
+      child: content,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2473,10 +2762,10 @@ class _MobileSelectionBar extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
+        constraints: const BoxConstraints(maxWidth: 540),
         child: Container(
           key: const ValueKey<String>('files-mobile-action-bar'),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.fromLTRB(10, 5, 10, 8),
           decoration: BoxDecoration(
             color: palette.surface,
             borderRadius: BorderRadius.circular(AppRadii.xl),
@@ -2491,10 +2780,11 @@ class _MobileSelectionBar extends StatelessWidget {
               ),
             ],
           ),
-          child: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              final bool narrow = constraints.maxWidth < 380;
-              return Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
                 children: <Widget>[
                   Expanded(
                     child: Text(
@@ -2508,115 +2798,74 @@ class _MobileSelectionBar extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (narrow)
-                    IconButton(
-                      key: const ValueKey<String>('files-mobile-download'),
-                      tooltip: s.actionDownload,
-                      onPressed: onDownload,
-                      icon: const Icon(Icons.download_rounded, size: 19),
-                      color: palette.primary,
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(38, 38),
-                        fixedSize: const Size(38, 38),
-                        padding: EdgeInsets.zero,
-                      ),
-                    )
-                  else
-                    FilledButton.tonalIcon(
-                      key: const ValueKey<String>('files-mobile-download'),
-                      onPressed: onDownload,
-                      icon: const Icon(Icons.download_rounded, size: 17),
-                      label: Text(s.actionDownload),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 38),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        textStyle: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  const SizedBox(width: 2),
-                  if (narrow)
-                    IconButton(
-                      key: const ValueKey<String>('files-mobile-share'),
-                      tooltip: s.actionShare,
-                      onPressed: onShare,
-                      icon: const Icon(Icons.share_rounded, size: 19),
-                      color: palette.primary,
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(38, 38),
-                        fixedSize: const Size(38, 38),
-                        padding: EdgeInsets.zero,
-                      ),
-                    )
-                  else
-                    TextButton.icon(
-                      key: const ValueKey<String>('files-mobile-share'),
-                      onPressed: onShare,
-                      style: TextButton.styleFrom(
-                        foregroundColor: palette.primary,
-                        minimumSize: const Size(0, 38),
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        textStyle: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      icon: const Icon(Icons.share_rounded, size: 17),
-                      label: Text(s.actionShare),
-                    ),
-                  const SizedBox(width: 2),
-                  if (narrow)
-                    IconButton(
-                      key: const ValueKey<String>('files-mobile-delete'),
-                      tooltip: s.actionDelete,
-                      onPressed: onDelete,
-                      icon: const Icon(Icons.delete_outline_rounded, size: 19),
-                      color: palette.danger,
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(38, 38),
-                        fixedSize: const Size(38, 38),
-                        padding: EdgeInsets.zero,
-                      ),
-                    )
-                  else
-                    TextButton.icon(
-                      key: const ValueKey<String>('files-mobile-delete'),
-                      onPressed: onDelete,
-                      style: TextButton.styleFrom(
-                        foregroundColor: palette.danger,
-                        minimumSize: const Size(0, 38),
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        textStyle: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      icon: const Icon(Icons.delete_outline_rounded, size: 17),
-                      label: Text(s.actionDelete),
-                    ),
                   IconButton(
                     key: const ValueKey<String>('files-mobile-clear'),
                     tooltip: s.filesClearSelection,
                     onPressed: onClear,
                     icon: const Icon(Icons.close_rounded, size: 18),
                     style: IconButton.styleFrom(
-                      minimumSize: const Size(34, 34),
-                      fixedSize: const Size(34, 34),
+                      minimumSize: const Size(32, 32),
+                      fixedSize: const Size(32, 32),
                       padding: EdgeInsets.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                   ),
                 ],
-              );
-            },
+              ),
+              const SizedBox(height: 3),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: <Widget>[
+                  _actionButton(
+                    context,
+                    palette,
+                    buttonKey: const ValueKey<String>(
+                      'files-mobile-download',
+                    ),
+                    icon: Icons.download_rounded,
+                    label: s.actionDownload,
+                    onPressed: onDownload,
+                    tonal: true,
+                  ),
+                  _actionButton(
+                    context,
+                    palette,
+                    buttonKey: const ValueKey<String>('files-mobile-share'),
+                    icon: Icons.share_rounded,
+                    label: s.actionShare,
+                    onPressed: onShare,
+                  ),
+                  if (showFileOperations)
+                    _actionButton(
+                      context,
+                      palette,
+                      buttonKey: const ValueKey<String>('files-mobile-copy'),
+                      icon: Icons.copy_all_rounded,
+                      label: s.fileOpCopyShort,
+                      onPressed: operationBusy ? null : onCopy,
+                    ),
+                  if (showFileOperations)
+                    _actionButton(
+                      context,
+                      palette,
+                      buttonKey: const ValueKey<String>('files-mobile-move'),
+                      icon: Icons.drive_file_move_outlined,
+                      label: s.fileOpMoveShort,
+                      onPressed: operationBusy ? null : onMove,
+                    ),
+                  _actionButton(
+                    context,
+                    palette,
+                    buttonKey: const ValueKey<String>('files-mobile-delete'),
+                    icon: Icons.delete_outline_rounded,
+                    label: s.actionDelete,
+                    foreground: palette.danger,
+                    onPressed: onDelete,
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
       ),

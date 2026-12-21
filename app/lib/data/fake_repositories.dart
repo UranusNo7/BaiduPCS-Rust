@@ -8,7 +8,11 @@ import 'repositories.dart';
 ///
 /// They intentionally contain no UI logic: every method forwards to
 /// [FakeBackend], which plays the role of the Rust Core for Stage 3.
-class FakeFilesRepository implements FilesRepository, PagedFilesRepository {
+class FakeFilesRepository
+    implements
+        FilesRepository,
+        PagedFilesRepository,
+        CloudFileOperationsRepository {
   FakeFilesRepository(this._backend);
 
   final FakeBackend _backend;
@@ -48,6 +52,20 @@ class FakeFilesRepository implements FilesRepository, PagedFilesRepository {
   @override
   Future<String> remotePathForFolder(String folderId) =>
       _backend.remotePathForFolder(folderId);
+
+  @override
+  Future<CloudFileOperationResult> copyFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) => _backend.copyFiles(fileIds, destPath: destPath, policy: policy);
+
+  @override
+  Future<CloudFileOperationResult> moveFiles(
+    List<String> fileIds, {
+    required String destPath,
+    required CloudFileConflictPolicy policy,
+  }) => _backend.moveFiles(fileIds, destPath: destPath, policy: policy);
 }
 
 class FakeTransfersRepository

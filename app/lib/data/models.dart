@@ -125,6 +125,93 @@ class FileEntry {
     bool get isFolder => kind == FileKind.folder;
 }
 
+/// User-facing conflict policy for cloud-internal copy/move operations.
+///
+/// Maps directly to Core's `ondup` parameter:
+/// - [keepBoth] -> `newcopy` (auto-rename the incoming item)
+/// - [skipExisting] -> `fail` (leave conflicting target items untouched)
+/// - [overwrite] -> `overwrite` (replace conflicting target items)
+enum CloudFileConflictPolicy {
+  keepBoth('newcopy'),
+  skipExisting('fail'),
+  overwrite('overwrite');
+
+  const CloudFileConflictPolicy(this.ondup);
+
+  /// Raw Core `ondup` wire value.
+  final String ondup;
+}
+
+enum CloudFileOperationKind { copy, move }
+
+/// One failed item from Core's `FileOperationResultDto.failedItems`.
+///
+/// [errorCode] `-8` is Core's same-name conflict marker.
+class CloudFileFailedItem {
+  const CloudFileFailedItem({
+    required this.from,
+    required this.to,
+    required this.errorCode,
+    required this.isDir,
+  });
+
+  final String from;
+  final String to;
+  final int errorCode;
+  final bool isDir;
+
+  bool get isConflict => errorCode == -8;
+}
+
+/// One successful top-level item reference (`from` -> `to`) from Core.
+class CloudFileOperationItem {
+  const CloudFileOperationItem({required this.from, required this.to});
+
+  final String from;
+  final String to;
+}
+
+/// Domain result of a copy/move request. Core's raw `kind` is validated in the
+/// repository; this shape always represents a completed response (full success
+/// or partial with [failedItems]); hard failures throw [CoreException].
+class CloudFileOperationResult {
+  const CloudFileOperationResult({
+    required this.total,
+    required this.succeeded,
+    required this.failedItems,
+    this.items = const <CloudFileOperationItem>[],
+    this.message,
+    this.errno,
+    this.taskErrno,
+    this.stillRunning = false,
+    this.policy = CloudFileConflictPolicy.keepBoth,
+  });
+
+  /// Effective total item count (Core total when positive, else input count).
+  final int total;
+
+  /// Items considered completed: all for a clean success, or
+  /// `total - failedItems.length` clamped to `0..total` for partial results.
+  final int succeeded;
+  final List<CloudFileFailedItem> failedItems;
+  final List<CloudFileOperationItem> items;
+  final String? message;
+  final int? errno;
+  final int? taskErrno;
+  final bool stillRunning;
+  final CloudFileConflictPolicy policy;
+
+  int get failedCount => failedItems.length;
+  bool get hasFailures => failedItems.isNotEmpty;
+  bool get hasConflict => failedItems.any((CloudFileFailedItem item) => item.isConflict);
+
+  /// True when there is at least one failure and every failure is Core's
+  /// same-name conflict (`errorCode == -8`).
+  bool get isConflict =>
+      failedItems.isNotEmpty &&
+      failedItems.every((CloudFileFailedItem item) => item.isConflict);
+}
+
 /// One step in the breadcrumb trail. The root crumb is rendered by the UI.
 class FolderCrumb {
   const FolderCrumb({required this.id, required this.name});

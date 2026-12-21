@@ -117,6 +117,76 @@ void main() {
           ),
         );
 
+        // 真实 FFI 的网盘内复制/移动：验证生成绑定与 Core 的本地校验/未登录
+        // 路径。有效但未登录的请求在 Core 取 active_client 时即返回
+        // not_authenticated，不发起网络请求；不调用任何登录态或真实复制移动。
+        debugPrint('FFI-DATA step 2c: real Core copy/move validation');
+        await expectLater(
+          rust
+              .copyFiles(
+                items: const <rust.FileOperationItemInput>[],
+                ondup: 'fail',
+              )
+              .timeout(const Duration(seconds: 30)),
+          throwsA(
+            isA<rust.BridgeError>()
+                .having((rust.BridgeError e) => e.code, 'code', 'invalid_argument')
+                .having((rust.BridgeError e) => e.message, 'message', contains('items 不能为空')),
+          ),
+        );
+        await expectLater(
+          rust
+              .moveFiles(
+                items: <rust.FileOperationItemInput>[
+                  rust.FileOperationItemInput(
+                    path: '/smoke-folder',
+                    dest: '/smoke-folder/child',
+                    newname: 'smoke-folder',
+                  ),
+                ],
+                ondup: 'overwrite',
+              )
+              .timeout(const Duration(seconds: 30)),
+          throwsA(
+            isA<rust.BridgeError>()
+                .having((rust.BridgeError e) => e.code, 'code', 'invalid_argument')
+                .having(
+                  (rust.BridgeError e) => e.message,
+                  'message',
+                  contains('不能把文件夹移动到自己的子目录'),
+                ),
+          ),
+        );
+        final rust.FileOperationItemInput smokeItem =
+            rust.FileOperationItemInput(
+              path: '/smoke-source.txt',
+              dest: '/smoke-target',
+              newname: 'smoke-source.txt',
+            );
+        await expectLater(
+          rust
+              .copyFiles(items: <rust.FileOperationItemInput>[smokeItem], ondup: 'bogus')
+              .timeout(const Duration(seconds: 30)),
+          throwsA(
+            isA<rust.BridgeError>()
+                .having((rust.BridgeError e) => e.code, 'code', 'invalid_argument')
+                .having((rust.BridgeError e) => e.message, 'message', contains('不支持的冲突策略')),
+          ),
+        );
+        await expectLater(
+          rust
+              .copyFiles(
+                items: <rust.FileOperationItemInput>[smokeItem],
+                ondup: 'fail',
+              )
+              .timeout(const Duration(seconds: 30)),
+          throwsA(
+            isA<rust.BridgeError>()
+                .having((rust.BridgeError e) => e.code, 'code', 'not_authenticated')
+                .having((rust.BridgeError e) => e.message, 'message', isNotEmpty),
+          ),
+        );
+
         final FfiTransfersRepository transfers = FfiTransfersRepository();
         // 批量上传能力与本地空输入守卫：空 ids 在调用生成 FFI 之前即被
         // invalid_argument 拒绝，不触达 Core/登录态/网络；不使用非空 ids
