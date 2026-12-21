@@ -450,3 +450,26 @@
 - 异常保留：真实模式 Core 初始化中仍显示状态条与转圈；连接失败仍显示「Core 连接失败」+原因+右侧刷新重试（`core-reconnect`）。正常后状态条自动消失；重连中暂时出现、恢复后再次消失。Core 生命周期/事件/数据与 Android 存储行为不受影响。
 - 自动验证：`flutter analyze --no-pub` 无问题；`flutter test --no-pub` **1051 passed**（原 1049 + 新增 live-mode 2；其中旧 live 模式 3 处断言按新期望更新：桌面/手机 connected 时无 `live-data-chip`/`实时数据`/`Core 已连接`/`core-reconnect` 但文件列表正常；新增 live 初始化显示→connected 隐藏；live 失败仍显示失败/原因/重试）。未做真实桌面界面截图/真机 dump，只做 Widget 状态验证与最终包构建，需用户更新后目视确认。
 - 最新直发包（覆盖 §38 的 18:xx 包）：Windows `BaiduPCS-Setup-1.0.0.exe` **20,863,988 bytes**，2026-12-20 21:24:45，SHA256 `E1960AFEEAAE06F195576A73980E384BBB7B8F92E7AF07FE95F7E82C15208E35`（Release 33.5s，app.so 11,076,496 bytes mtime 21:24:24；静默安装/卸载 CheckR40 退出码 0、文件/DLL 齐全、目录移除无残留）。Android 直发 `app-release.apk` **150,965,425 bytes**，2026-12-20 21:23:00，SHA256 `8B3D878F0FFDF59F74D1A94D414678C9C5D0657FA5252B9AF893F3BC80D90094`（`CN=BaiduPCS Upload`、证书 SHA256 `826c3796…095b`；可覆盖安装旧同签名包）；AAB 138,424,018 bytes / 4F1B5AFC…（附带，直发不用）；Debug APK 359,561,385 bytes / 3E589C80…（仅开发）。用户升级 Windows 安装包/Android Release APK 后即可看到精简后的正式界面。
+
+## 40. 网盘内复制/移动手工验收 + v1.1.0 云编译发布（2026-12-21）
+
+### A. 自动化/云构建结果
+
+- 单测：`flutter analyze --no-pub` 无问题；`flutter test --no-pub` **1103 passed**（1.0.0 的 1051 全保留 + 新增 52：FFI 仓库 13、Fake 语义 11、Controller 8、目标选择器 8、Widget 12）。新增 `integration_test/ffi_data_smoke_test.dart` 真实 FFI copy/move 校验（空 items、移入自身子目录、非法 ondup、未登录有效请求）只通过 analyze，**未执行 integration**。
+- GitHub Actions：`Client CI` run `50832631618`（提交 `9ab7df7`）成功（Rust lib 1790/16 集成/cargo check、Flutter analyze/1103 tests/Windows debug）；`Build Client Release (Windows + Android)` run `50832660202` Windows 与 Android job 均成功；`Publish Client Release from Build Artifacts` run `50840015120` 成功，将产物发布为 [v1.1.0](https://github.com/UranusNo7/BaiduPCS-Rust/releases/tag/v1.1.0)（Latest）。
+- v1.1.0 直发附件（由 Actions 构建、签名、计算哈希并上传，未在本地下载/重装）：
+  - Windows `BaiduPCS-Setup-1.1.0.exe`：**20,908,802 bytes**，FileVersion/ProductVersion `1.1.0.0`，SHA256 `188B4DA03947C5EE16ECADCE0473780226702DB07866F90DF4D523753B397641`。
+  - Android `BaiduPCS-android-1.1.0-release.apk`：**151,135,789 bytes**，SHA256 `2E53B1DC783E3B68EA6755D1AAB349CA71C51E5CB180FA96EE3E3D7606CB9330`；V2 signer `CN=BaiduPCS Upload, O=BaiduPCS-Rust, C=CN`，证书 SHA256 `826c3796…095b`，同 1.0.0 签名可覆盖升级；权限 INTERNET/MANAGE_EXTERNAL_STORAGE/WRITE_EXTERNAL_STORAGE maxSdk 29。
+  - `SHA256SUMS.txt` 192 bytes（digest `60640c6c4525d04c574f8984e5c089a849842aa894137a0ce3d2e7744067e82b`）。
+- 本地编译已按用户要求停用并清理：中止未完成的本地 Android release 构建；`app/build`、`app/.dart_tool`、`app/android/.gradle` 等中间缓存移除；后续发布走 `.github/workflows/client-release.yml` 与 `publish-release.yml`（签名经加密 Secrets 注入临时 runner）。
+
+### B. 复制/移动手工步骤（更新 v1.1.0 后真机验证）
+
+- [ ] **入口**：登录后文件列表选中 1 个文件/文件夹，右键出现「复制到…」「移动到…」（桌面）；多选文件+文件夹后桌面工具栏出现复制/移动按钮；手机 400×860/360×800 底部操作栏两行中可见「复制」「移动」且不溢出、不遮挡关闭按钮；右键单条在已多选时只作用于该条（或按设计选中单条），工具栏/底栏作用于全部选中。
+- [ ] **选择目标**：点复制/移动后打开网盘目录选择器（仅文件夹；从当前目录开始）；点击文件夹可进入，面包屑/返回上级/根目录/刷新/加载更多正常；取消/返回不产生任何复制/移动请求。尝试选择源项目当前所在目录时确认按钮禁用并显示中文原因；选中文件夹时，尝试选该文件夹自身或进入其子目录后确认禁用并显示复制/移动各自原因。
+- [ ] **确认与策略**：选合法目标（如进入另一目录或根）确认后弹窗显示「复制到/移动到 目标」、源摘要（最多 3 个名称 +N）、目标路径与三种冲突策略，默认「保留两者」。切到「覆盖目标同名项」出现红色警告（同名文件覆盖不可恢复、同名文件夹被整个替换而非合并）；取消/返回不写任何数据。
+- [ ] **复制成功/重名**：在根/其他目录确认复制到目标文件夹，成功提示「已复制 N 项到 目标」，列表刷新/选择清空；进入目标目录能看到副本（文件内容/大小正确；文件夹连同子项都出现）。目标已有同名项时默认保留两者：原项保持不动，新项自动改名 `x(1).ext` 或 `x(1)`（实际名称由百度决定），不丢原内容。对搜索结果中的文件执行复制仍可到目标目录。
+- [ ] **移动成功/重名**：移动 1 个文件或文件夹到其他目录，源目录中消失且目标目录中可访问（原内容/子目录完整）；移动后再次打开源/目标目录无过期缓存错误。目标有同名项时确认保留两者不覆盖原项；选择跳过同名项时原项不动、其他不冲突项目照常完成，结果提示成功数与被跳过项；全部同名时列表不变化、选择保留，可改「覆盖」重试。
+- [ ] **覆盖同名**：用可丢弃测试项验证覆盖同名文件（目标被新内容替换）与同名文件夹（目标旧文件夹整个被替换，旧子项不在，不合并）；操作不可恢复/无撤销/无回收站，请勿对重要文件使用。
+- [ ] **失败/异常**：断网/登录失效/目标不可写/加密文件或文件夹等由 Core 报错时，确认弹窗内联显示 Core 原文可重试/取消，SnackBar 显示错误原文，选择保留、列表不丢；后台仍处理（`still_running`）时提示仍在处理，稍后手动刷新观察，不声称全部完成。操作提交中按钮禁用/转圈，重复点击不重复发请求。
+- [ ] **未实测边界**：真实百度账号下的远端复制/移动、-8 同名冲突/部分成功/覆盖真实行为、权限拒绝、加密/特殊文件夹、大文件、大批量、长任务及真机 UI 均未端到端确认（本轮仅 FFI 映射注入/Fake/Widget + Actions 构建）；Windows 1.1.0 未在本地静默安装复验、Android 1.1.0 未在模拟器重跑；真机若遇到错误提示或结果不符请附源/目标/策略/提示截图反馈。

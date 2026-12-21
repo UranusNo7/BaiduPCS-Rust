@@ -3865,3 +3865,16 @@ transfer/backup` 的内层带 `"event_type":"<事件名>"`，`share_sync` 的内
   服务器异步任务；测试通过 `FakeBackend(latency: Duration.zero)`/gate 实现零
   Timer 确定性。真实 Core/UI 的最终 release 构建与真机冒烟由 Lead 统一完成并
   记录最新产物哈希（§9 哈希不包含本节）。
+
+### 11. 复制/移动 v1.1.0 集成与 GitHub Actions 云编译发布（2026-12-21 最新）
+
+- **用户要求改为 GitHub Actions 编译**：本地启动的 `flutter build apk --release` 已中止并清理中间产物，最终 Windows 安装包与 Android 签名 APK 全部由 GitHub 托管 runner 编译，不再在本机重新打包。
+- **版本 bump**：`pubspec.yaml` → `1.1.0+2`；`windows/runner/Runner.rc` fallback → `1.1.0` / `1,1,0,0`。§10 是功能实现时点记录，其「未改 pubspec、未构建」由本节/Lead 后续集成覆盖；功能、测试、Rust/生成绑定均未因版本 bump 改变。`app/.gitignore` 增加忽略 Gradle 新生成的 `/android/.kotlin/`；本地构建缓存/临时产物未入库。
+- **新增真实 FFI 冒烟检查**（`integration_test/ffi_data_smoke_test.dart`）：直接调用生成的 `rust.copyFiles/moveFiles`，验证空 items 的 `invalid_argument`、移动到自身子目录的 `invalid_argument`、非法 `ondup` 拒绝与合法未登录请求的 `not_authenticated`（均在取客户端/本地校验处返回，不发起网络）。该 integration 测试已通过 analyze 但**未在本地/Actions 实际运行**；真实账号复制/移动成功与同名冲突码仍需真机确认。
+- **GitHub Actions 云编译**（`.github/workflows/client-release.yml`，手动触发或 `v*` tag）：Windows runner 用 Flutter 3.44.6 + Rust 1.87.0 执行 `flutter build windows --release`、安装 Inno Setup 6 并调用 `installer/build_installer.ps1 -SkipReleaseBuild` 产出安装包；Ubuntu runner 用 Flutter 3.44.6、JDK 17、Rust 1.87.0 构建签名 Android Release APK。Android 签名密钥库/口令通过仓库加密 Secrets（`ANDROID_UPLOAD_KEYSTORE_BASE64`、`ANDROID_UPLOAD_STORE_PASSWORD`、`ANDROID_UPLOAD_KEY_PASSWORD`、`ANDROID_UPLOAD_KEY_ALIAS`）注入 job，仅写入临时 runner 并在结束时删除；仓库源码/日志不含 keystore/密码。工作流验证 `apksigner` 证书、`aapt2` 权限（INTERNET/MANAGE_EXTERNAL_STORAGE/WRITE maxSdk 29）并上传 `windows-installer`、`android-release` 附件（含各自 SHA256SUMS）。
+- **Actions 结果**：`Client CI`（提交 `9ab7df7`，run `50832631618`）全绿：Rust lib 1790、16 Core 集成、cargo check bins、Flutter analyze、1103 tests、Windows debug build；`Build Client Release (Windows + Android)`（run `50832660202`）两个平台 job 均成功。本地 Lead 已复跑 `flutter analyze --no-pub` 无问题与 `flutter test --no-pub` **1103 passed**；本地构建日志/缓存随后清理。
+- **发布工作流与正式 Release**：`.github/workflows/publish-release.yml` 只下载指定成功构建运行的附件、合并生成 `SHA256SUMS.txt`（对真实产出的 exe/apk 计算），再由仓库 token 创建/更新 Release；不重新编译。run `50840015120` 成功发布 [v1.1.0](https://github.com/UranusNo7/BaiduPCS-Rust/releases/tag/v1.1.0)（Latest，tag 指向包含发布工作流/说明的 `e0127ca`；构建源提交 `9ab7df7`）：
+  - **Windows `BaiduPCS-Setup-1.1.0.exe`：20,908,802 bytes（约 19.94 MB），SHA256 `188B4DA03947C5EE16ECADCE0473780226702DB07866F90DF4D523753B397641`**，FileVersion/ProductVersion `1.1.0.0`（Actions Release 编译 + Inno 打包；未在本地静默安装/实机复验本版，Actions 仅生成/校验哈希/上传）。
+  - **Android 直发 `BaiduPCS-android-1.1.0-release.apk`：151,135,789 bytes（约 144.1 MiB），SHA256 `2E53B1DC783E3B68EA6755D1AAB349CA71C51E5CB180FA96EE3E3D7606CB9330`**；Actions 日志 `apksigner` 确认为 `CN=BaiduPCS Upload, O=BaiduPCS-Rust, C=CN`、证书 SHA-256 `826c3796…095b`（与 1.0.0 相同，可直接覆盖升级）；未做 Play/AAB；本次未跑模拟器/真机冒烟，真机复制/移动与覆盖冲突需用户实测。
+  - `SHA256SUMS.txt`（发布附件，192 bytes，digest `60640c6c4525d04c574f8984e5c089a849842aa894137a0ce3d2e7744067e82b`）内含上述两项哈希。旧 v1.0.0 的 1.0.0 安装包/APK 保留在其 Release 与本地 `D:\python_code\BaiduPCS-Releases\2026-12-20`，本次没有本地下载新附件。
+- **构建方式说明**：后续发新版可在 Actions 运行 `Build Client Release (Windows + Android)`，再用 `Publish Client Release from Build Artifacts` 输入 `run_id`/`tag`/`title`（说明文件放 `.github/release-notes/<tag>.md`）。本机不再需要长时间 Rust/Android 编译；本机仅运行 analyze/单测与（可选）integration。 Secrets 已由本地 keystore 加密写入 GitHub，仓库中不含真实密钥/密码；若轮换/撤销上传密钥需同时更新 Secrets 与本地备份。
