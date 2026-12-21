@@ -1,0 +1,87 @@
+name: Publish Client Release from Build Artifacts
+
+# 把一次已成功的「Build Client Release (Windows + Android)」运行的附件
+# （Windows 安装包、已签名 Android Release APK）汇总、校验并发布为 GitHub Release。
+# 不在 runner 上重新编译；只允许手动触发并需提供源运行编号、版本 tag 与标题。
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Source "Build Client Release (Windows + Android)" run ID'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag (e.g. v1.1.0), also used to locate .github/release-notes/<tag>.md'
+        required: true
+        type: string
+      title:
+        description: 'Release title'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-client-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify artifacts and publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download successful build artifacts from source run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: downloaded
+
+      - name: Assemble release assets and checksums
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test -f ".github/release-notes/${TAG}.md"
+          WIN=$(find downloaded/windows-installer -maxdepth 1 -name 'BaiduPCS-Setup-*.exe' -type f | sort | head -1)
+          APK=$(find downloaded/android-release -maxdepth 1 -name 'BaiduPCS-android-*-release.apk' -type f | sort | head -1)
+          test -n "$WIN"
+          test -n "$APK"
+          mkdir -p dist
+          cp "$WIN" dist/
+          cp "$APK" dist/
+          (cd dist && sha256sum *.exe *.apk | awk '{print toupper($1) "  " $2}' | sort -k2 > SHA256SUMS.txt)
+          ls -l dist
+          cat dist/SHA256SUMS.txt
+          test -s dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          NOTES=".github/release-notes/${TAG}.md"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/*.exe dist/*.apk dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES" \
+              --latest
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file "$NOTES" --latest
+            gh release upload "$TAG" dist/*.exe dist/*.apk dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          echo "Published release ${TAG} from build run ${RUN_ID}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,name,isDraft,isPrerelease,assets \
+            --jq '{url,tagName,name,isDraft,isPrerelease,assets:[.assets[]|{name,size,state,digest}]}'
