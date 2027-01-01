@@ -128,7 +128,7 @@ void main() {
     );
 
     test(
-      'unknown strategy strings fall back to Core defaults while rawMap keeps originals; save uses fallback/known wire values',
+      'saving a directory preserves unknown conflict policies despite typed fallbacks',
       () {
         final Map<String, dynamic> raw = defaultSettingsRawConfig();
         raw['conflict_strategy'] = <String, dynamic>{
@@ -145,14 +145,17 @@ void main() {
         );
         expect(DownloadConflictStrategy.tryParse('future_strategy'), isNull);
         expect(UploadConflictStrategy.tryParse(null), isNull);
-        final Map<String, dynamic> updated = t.buildUpdatedConfigMap();
+        final Map<String, dynamic> updated = t
+            .copyWith(downloadDir: '/new-directory')
+            .buildUpdatedConfigMap();
+        expect(updated['download']['download_dir'], '/new-directory');
         expect(
           updated['conflict_strategy']['default_download_strategy'],
-          'overwrite',
+          'future_strategy',
         );
         expect(
           updated['conflict_strategy']['default_upload_strategy'],
-          'smart_dedup',
+          'something_else',
         );
         // Raw map remains untouched even after serialization.
         expect(

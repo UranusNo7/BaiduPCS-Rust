@@ -815,8 +815,8 @@ class AppStrings {
   // ---------------------------------------------------------------------------
   String get settingsTransferStorage => _t('传输与存储', 'Transfers & storage');
   String get settingsTransferStorageDescription => _t(
-    '调整下载目录、冲突策略、并发、线程、分片与重试等传输参数，保存后由 Core 校验并立即应用。',
-    'Adjust the download directory, conflict defaults, concurrency, threads, chunk sizes and retries. Core validates and applies changes on save.',
+    '选择下载目录，设置上传时要跳过的内容。',
+    'Choose where to save downloads and what to skip when uploading.',
   );
   String get settingsTransferLoading =>
       _t('正在加载传输与存储配置…', 'Loading transfer & storage settings…');
@@ -834,24 +834,6 @@ class AppStrings {
       _t('下载文件的默认保存位置（绝对路径）', 'Default absolute location for downloaded files');
   String get settingsTransferDownloadDirRequired =>
       _t('下载目录不能为空', 'Download directory is required');
-  String get settingsTransferDownloadStrategy =>
-      _t('默认下载冲突策略', 'Default download conflict strategy');
-  String get settingsTransferUploadStrategy =>
-      _t('默认上传冲突策略', 'Default upload conflict strategy');
-  String get settingsTransferDownloadConcurrency =>
-      _t('最大同时下载任务数', 'Max concurrent downloads');
-  String get settingsTransferUploadConcurrency =>
-      _t('最大同时上传任务数', 'Max concurrent uploads');
-  String get settingsTransferConcurrencyHint =>
-      _t('请输入大于 0 的整数', 'Enter an integer greater than 0');
-  String get settingsTransferDownloadConcurrencyInvalid => _t(
-    '最大同时下载任务数必须为大于 0 的整数',
-    'Max concurrent downloads must be an integer greater than 0',
-  );
-  String get settingsTransferUploadConcurrencyInvalid => _t(
-    '最大同时上传任务数必须为大于 0 的整数',
-    'Max concurrent uploads must be an integer greater than 0',
-  );
   String get settingsTransferSavedWithWarning =>
       _t('已保存，但有需要检查的警告', 'Saved with a warning to review');
   String get settingsTransferWarningTitle =>
@@ -863,54 +845,10 @@ class AppStrings {
   String get settingsTransferWarningDismiss => _t('知道了', 'Dismiss');
   String get settingsTransferDetails => _t('详细信息', 'Details');
   String get settingsTransferPreserveNote => _t(
-    '仅更新页面列出的传输参数；代理、通知、界面等其余配置与未知字段保持原样。',
-    'Only the transfer parameters shown on this page are updated; proxy, notification, UI and other/unknown config fields are preserved.',
+    '默认按账号自动分配传输资源，无需手动调节。',
+    'By default, transfer resources are allocated automatically per account.',
   );
-  String get settingsTransferDownloadGroupTitle =>
-      _t('下载参数', 'Download settings');
-  String get settingsTransferUploadGroupTitle => _t('上传参数', 'Upload settings');
-  String get settingsTransferDownloadThreads =>
-      _t('最大全局下载线程数', 'Max global download threads');
-  String get settingsTransferUploadThreads =>
-      _t('最大全局上传线程数', 'Max global upload threads');
-  String get settingsTransferDownloadChunkSize =>
-      _t('下载分片大小（MB）', 'Download chunk size (MB)');
-  String get settingsTransferUploadChunkSize =>
-      _t('上传分片大小（MB）', 'Upload chunk size (MB)');
-  String get settingsTransferDownloadRetries =>
-      _t('下载失败重试次数', 'Download retries');
-  String get settingsTransferUploadRetries => _t('上传失败重试次数', 'Upload retries');
-  String get settingsTransferRangeThreads => _t('范围 1–64', 'Range 1–64');
-  String get settingsTransferRangeDownloadChunk =>
-      _t('范围 1–32 MB', 'Range 1–32 MB');
-  String get settingsTransferRangeUploadChunk =>
-      _t('范围 4–32 MB', 'Range 4–32 MB');
-  String get settingsTransferRangeRetries =>
-      _t('范围 0–100（0 表示不重试）', 'Range 0–100 (0 = no retries)');
-  String get settingsTransferDownloadThreadsInvalid => _t(
-    '最大全局下载线程数必须为 1–64 的整数',
-    'Max global download threads must be an integer from 1 to 64',
-  );
-  String get settingsTransferUploadThreadsInvalid => _t(
-    '最大全局上传线程数必须为 1–64 的整数',
-    'Max global upload threads must be an integer from 1 to 64',
-  );
-  String get settingsTransferDownloadChunkInvalid => _t(
-    '下载分片大小必须为 1–32 的整数（MB）',
-    'Download chunk size must be an integer from 1 to 32 MB',
-  );
-  String get settingsTransferUploadChunkInvalid => _t(
-    '上传分片大小必须为 4–32 的整数（MB）',
-    'Upload chunk size must be an integer from 4 to 32 MB',
-  );
-  String get settingsTransferDownloadRetriesInvalid => _t(
-    '下载失败重试次数必须为 0–100 的整数',
-    'Download retries must be an integer from 0 to 100',
-  );
-  String get settingsTransferUploadRetriesInvalid => _t(
-    '上传失败重试次数必须为 0–100 的整数',
-    'Upload retries must be an integer from 0 to 100',
-  );
+  String get settingsTransferUploadGroupTitle => _t('上传选项', 'Upload options');
   String get settingsTransferSkipHiddenFiles =>
       _t('跳过隐藏文件', 'Skip hidden files');
   String get settingsTransferSkipHiddenFilesHint => _t(
@@ -935,17 +873,13 @@ class AppStrings {
   String get settingsTransferResetDialogTitle =>
       _t('恢复推荐配置？', 'Restore recommended settings?');
   String get settingsTransferResetDialogBody => _t(
-    '将在 Core 中重置为推荐配置并立即应用；未保存的修改会丢失。已保存的自定义设置（包括只读透传项）以 Core 返回的推荐配置为准，可能被重置为推荐值，请确认是否继续。',
-    'Core will reset to the recommended configuration and apply it immediately; unsaved changes will be lost. Saved custom settings (including read-only passthrough fields) follow the recommended config returned by Core and may be reset. Continue?',
+    '立即恢复推荐的下载参数，并放弃未保存的修改。已保存的目录、上传选项和同名文件处理方式不变。',
+    'Apply the recommended download settings and discard unsaved changes. Your saved folder, upload options and file conflict rules will stay the same.',
   );
   String get settingsTransferResetConfirm => _t('恢复并应用', 'Restore & apply');
   String get settingsTransferResetCancel => _t('取消', 'Cancel');
   String get settingsTransferResetSuccess =>
       _t('已恢复推荐配置并立即应用', 'Recommended settings restored and applied');
-  String get settingsStrategyOverwrite => _t('覆盖', 'Overwrite');
-  String get settingsStrategySkip => _t('跳过', 'Skip');
-  String get settingsStrategyAutoRename => _t('自动重命名', 'Auto rename');
-  String get settingsStrategySmartDedupe => _t('智能去重', 'Smart dedupe');
   String get settingsTransferCoreUpdating => _t('更新中…', 'Updating…');
   String settingsTransferSavedMessage(String message) => message;
 

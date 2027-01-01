@@ -84,15 +84,9 @@ bool _switchEnabled(WidgetTester tester, String key) {
   return tester.widget<Switch>(_key(key)).onChanged != null;
 }
 
-bool _chipSelected(WidgetTester tester, String key) {
-  return tester.widget<ChoiceChip>(_key(key)).selected;
-}
+bool _dirtyVisible() => _key(_dirtyKey).evaluate().isNotEmpty;
 
-bool _dirtyVisible() =>
-    _key('settings-transfer-dirty-indicator').evaluate().isNotEmpty;
-
-bool _warningVisible() =>
-    _key('settings-transfer-warning').evaluate().isNotEmpty;
+bool _warningVisible() => _key(_warningKey).evaluate().isNotEmpty;
 
 String _buttonText(WidgetTester tester, String key) {
   final Finder text = find.descendant(
@@ -102,94 +96,161 @@ String _buttonText(WidgetTester tester, String key) {
   return tester.widget<Text>(text.first).data ?? '';
 }
 
-String _downloadThreadsKey = 'settings-transfer-download-threads-field';
-String _downloadChunkKey = 'settings-transfer-download-chunk-size-field';
-String _downloadRetriesKey = 'settings-transfer-download-retries-field';
-String _uploadThreadsKey = 'settings-transfer-upload-threads-field';
-String _uploadChunkKey = 'settings-transfer-upload-chunk-size-field';
-String _uploadRetriesKey = 'settings-transfer-upload-retries-field';
-String _skipHiddenKey = 'settings-transfer-upload-skip-hidden-switch';
-String _skipRapidKey = 'settings-transfer-upload-skip-rapid-switch';
+const String _dirKey = 'settings-transfer-dir-field';
+const String _skipHiddenKey = 'settings-transfer-upload-skip-hidden-switch';
+const String _skipRapidKey = 'settings-transfer-upload-skip-rapid-switch';
+const String _saveKey = 'settings-transfer-save';
+const String _revertKey = 'settings-transfer-revert';
+const String _reloadKey = 'settings-transfer-reload';
+const String _dirtyKey = 'settings-transfer-dirty-indicator';
+const String _warningKey = 'settings-transfer-warning';
 const String _resetButtonKey = 'settings-reset-recommended';
 const String _resetDialogKey = 'settings-reset-recommended-dialog';
 const String _resetConfirmKey = 'settings-reset-recommended-confirm';
 const String _resetCancelKey = 'settings-reset-recommended-cancel';
 const String _pickerButtonKey = 'settings-pick-download-dir';
 
+const List<String> _hiddenLegacyKeys = <String>[
+  'settings-transfer-download-concurrency-field',
+  'settings-transfer-download-threads-field',
+  'settings-transfer-download-chunk-size-field',
+  'settings-transfer-download-retries-field',
+  'settings-transfer-upload-concurrency-field',
+  'settings-transfer-upload-threads-field',
+  'settings-transfer-upload-chunk-size-field',
+  'settings-transfer-upload-retries-field',
+  'settings-transfer-download-strategy-overwrite',
+  'settings-transfer-download-strategy-skip',
+  'settings-transfer-download-strategy-auto_rename',
+  'settings-transfer-upload-strategy-smart_dedup',
+  'settings-transfer-upload-strategy-auto_rename',
+  'settings-transfer-upload-strategy-overwrite',
+];
+
+Map<String, dynamic> _rawWithLegacyHiddenConfig({
+  bool unknownConflictPolicies = false,
+}) {
+  final Map<String, dynamic> raw = defaultSettingsRawConfig();
+  final Map<String, dynamic> download = raw['download'] as Map<String, dynamic>;
+  download['max_concurrent_tasks'] = 4;
+  download['max_global_threads'] = 11;
+  download['chunk_size_mb'] = 9;
+  download['max_retries'] = 7;
+  final Map<String, dynamic> upload = raw['upload'] as Map<String, dynamic>;
+  upload['max_concurrent_tasks'] = 6;
+  upload['max_global_threads'] = 13;
+  upload['chunk_size_mb'] = 8;
+  upload['max_retries'] = 9;
+  final Map<String, dynamic> conflict =
+      raw['conflict_strategy'] as Map<String, dynamic>;
+  conflict['default_download_strategy'] = unknownConflictPolicies
+      ? 'future_download_policy'
+      : 'skip';
+  conflict['default_upload_strategy'] = unknownConflictPolicies
+      ? 'future_upload_policy'
+      : 'auto_rename';
+  return raw;
+}
+
+/// Mirrors Core's reset: only the recommended download parameters change;
+/// the saved directory, upload switches, conflict strategies and every other
+/// field keep their persisted values.
+Map<String, dynamic> _recommendedKeepingVisibleState(
+  Map<String, dynamic> current,
+) {
+  final Map<String, dynamic> config = (jsonDecode(jsonEncode(current)) as Map)
+      .cast<String, dynamic>();
+  final Map<String, dynamic> download =
+      config['download'] as Map<String, dynamic>;
+  download['max_global_threads'] = kDefaultDownloadMaxGlobalThreads;
+  download['chunk_size_mb'] = kDefaultDownloadChunkSizeMb;
+  download['max_concurrent_tasks'] = 5;
+  return config;
+}
+
+void _useRecommendedBasedOnCurrent(FakeSettingsRepository repo) {
+  repo.setRecommendedRawConfig(
+    _recommendedKeepingVisibleState(
+      jsonDecode(repo.rawJson) as Map<String, dynamic>,
+    ),
+  );
+}
+
+void _expectHiddenLegacyAbsent(WidgetTester tester) {
+  for (final String key in _hiddenLegacyKeys) {
+    expect(_key(key), findsNothing, reason: 'hidden legacy control $key');
+  }
+}
+
+void _expectOnlyVisibleTransferControls(WidgetTester tester) {
+  final Finder section = _key('settings-transfer-section');
+  expect(
+    find.descendant(of: section, matching: find.byType(TextField)),
+    findsOneWidget,
+  );
+  expect(
+    find.descendant(of: section, matching: find.byType(Switch)),
+    findsNWidgets(2),
+  );
+  expect(
+    find.descendant(of: section, matching: find.byType(ChoiceChip)),
+    findsNothing,
+  );
+  _expectHiddenLegacyAbsent(tester);
+}
+
 void main() {
-  group('Settings expanded fields rendering & editing', () {
+  group('Settings visible controls rendering & editing', () {
     testWidgets(
-      'new groups/fields/switches render defaults, localized ranges and reset button; picker button hidden when no picker injected',
+      'legacy numeric inputs and conflict strategy chips are absent; directory, upload switches and reset render defaults; picker hidden when not injected',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(tester, repo: repo);
         expect(_key('settings-transfer-section'), findsOneWidget);
-        expect(find.text('下载参数'), findsOneWidget);
-        expect(find.text('上传参数'), findsOneWidget);
-        expect(_fieldText(tester, _downloadThreadsKey), '8');
-        expect(_fieldText(tester, _downloadChunkKey), '16');
-        expect(_fieldText(tester, _downloadRetriesKey), '3');
-        expect(_fieldText(tester, _uploadThreadsKey), '6');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(_fieldText(tester, _uploadRetriesKey), '3');
-        expect(
-          _fieldText(tester, 'settings-transfer-download-concurrency-field'),
-          '3',
-        );
-        expect(
-          _fieldText(tester, 'settings-transfer-upload-concurrency-field'),
-          '2',
-        );
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
-        expect(_switchValue(tester, _skipHiddenKey), isFalse);
-        expect(_switchValue(tester, _skipRapidKey), isFalse);
-        expect(find.text('最大全局下载线程数'), findsOneWidget);
-        expect(find.text('最大全局上传线程数'), findsOneWidget);
-        expect(find.text('下载分片大小（MB）'), findsOneWidget);
-        expect(find.text('上传分片大小（MB）'), findsOneWidget);
-        expect(find.text('下载失败重试次数'), findsOneWidget);
-        expect(find.text('上传失败重试次数'), findsOneWidget);
+        expect(find.text('上传选项'), findsOneWidget);
         expect(find.text('跳过隐藏文件'), findsOneWidget);
         expect(find.text('跳过秒传'), findsOneWidget);
-        expect(find.text('范围 1–64'), findsNWidgets(2));
-        expect(find.text('范围 1–32 MB'), findsOneWidget);
-        expect(find.text('范围 4–32 MB'), findsOneWidget);
-        expect(find.text('范围 0–100（0 表示不重试）'), findsNWidgets(2));
+        expect(find.text('下载参数'), findsNothing);
+        expect(find.text('上传参数'), findsNothing);
+        expect(find.text('默认下载冲突策略'), findsNothing);
+        expect(find.text('最大同时下载任务数'), findsNothing);
+        _expectOnlyVisibleTransferControls(tester);
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
+        expect(_switchValue(tester, _skipHiddenKey), isFalse);
+        expect(_switchValue(tester, _skipRapidKey), isFalse);
+        expect(_switchEnabled(tester, _skipHiddenKey), isTrue);
+        expect(_switchEnabled(tester, _skipRapidKey), isTrue);
         expect(_key(_resetButtonKey), findsOneWidget);
         expect(_buttonEnabled(tester, _resetButtonKey), isTrue);
         expect(tester.widget(_key(_resetButtonKey)), isA<OutlinedButton>());
         expect(_buttonText(tester, _resetButtonKey), '恢复推荐配置');
         expect(_key(_pickerButtonKey), findsNothing);
         expect(_dirtyVisible(), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'editing all eight new fields marks dirty; save sends only whitelisted keys with new values and preserves unknown fields/read-only values; baseline clears dirty',
+      'editing directory and both switches marks dirty; save sends visible values only while hidden legacy numbers, newer conflict policies and unknown fields survive; baseline clears dirty',
       (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository();
-        final Map<String, dynamic> original = defaultSettingsRawConfig();
+        final Map<String, dynamic> original = _rawWithLegacyHiddenConfig(
+          unknownConflictPolicies: true,
+        );
+        final FakeSettingsRepository repo = FakeSettingsRepository(
+          rawConfig: original,
+        );
         await _openSettings(tester, repo: repo);
-        await _enterKey(tester, _downloadThreadsKey, '20');
-        await _enterKey(tester, _downloadChunkKey, '10');
-        await _enterKey(tester, _downloadRetriesKey, '5');
-        await _enterKey(tester, _uploadThreadsKey, '14');
-        await _enterKey(tester, _uploadChunkKey, '12');
-        await _enterKey(tester, _uploadRetriesKey, '6');
+        await _enterKey(tester, _dirKey, r'F:\New Downloads\目录');
         await _tapKey(tester, _skipHiddenKey);
         await _tapKey(tester, _skipRapidKey);
         expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_switchValue(tester, _skipRapidKey), isTrue);
         expect(_dirtyVisible(), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isTrue);
-        await _tapKey(tester, 'settings-transfer-save');
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
+        expect(_buttonEnabled(tester, _revertKey), isTrue);
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 1);
         expect(
           repo.loadCalls,
@@ -197,41 +258,40 @@ void main() {
           reason: 'saving never reloads; uses submitted values',
         );
         final TransferStorageConfig saved = repo.savedConfigs.single;
-        expect(saved.downloadMaxGlobalThreads, 20);
-        expect(saved.downloadChunkSizeMb, 10);
-        expect(saved.downloadMaxRetries, 5);
-        expect(saved.uploadMaxGlobalThreads, 14);
-        expect(saved.uploadChunkSizeMb, 12);
-        expect(saved.uploadMaxRetries, 6);
+        expect(saved.downloadDir, r'F:\New Downloads\目录');
         expect(saved.uploadSkipHiddenFiles, isTrue);
         expect(saved.uploadSkipRapidUpload, isTrue);
-        // Existing five values remain at their baseline when not edited.
-        expect(saved.downloadDir, r'D:\BaiduPCS\Downloads');
-        expect(
-          saved.downloadConflictStrategy,
-          DownloadConflictStrategy.overwrite,
-        );
-        expect(
-          saved.uploadConflictStrategy,
-          UploadConflictStrategy.smartDedupe,
-        );
-        expect(saved.downloadMaxConcurrentTasks, 3);
-        expect(saved.uploadMaxConcurrentTasks, 2);
+        expect(saved.downloadMaxConcurrentTasks, 4);
+        expect(saved.downloadMaxGlobalThreads, 11);
+        expect(saved.downloadChunkSizeMb, 9);
+        expect(saved.downloadMaxRetries, 7);
+        expect(saved.uploadMaxConcurrentTasks, 6);
+        expect(saved.uploadMaxGlobalThreads, 13);
+        expect(saved.uploadChunkSizeMb, 8);
+        expect(saved.uploadMaxRetries, 9);
         final Map<String, dynamic> sent =
             jsonDecode(repo.lastSavedConfigJson!) as Map<String, dynamic>;
-        expect(sent['download']['max_global_threads'], 20);
-        expect(sent['download']['chunk_size_mb'], 10);
-        expect(sent['download']['max_retries'], 5);
-        expect(sent['download']['max_concurrent_tasks'], 3);
-        expect(sent['download']['download_dir'], r'D:\BaiduPCS\Downloads');
-        expect(sent['download']['ask_each_time'], isTrue);
-        expect(sent['download']['custom_download_flag'], 'keep-download-flag');
-        expect(sent['upload']['max_global_threads'], 14);
-        expect(sent['upload']['chunk_size_mb'], 12);
-        expect(sent['upload']['max_retries'], 6);
-        expect(sent['upload']['max_concurrent_tasks'], 2);
+        expect(sent['download']['download_dir'], r'F:\New Downloads\目录');
         expect(sent['upload']['skip_hidden_files'], isTrue);
         expect(sent['upload']['skip_rapid_upload'], isTrue);
+        expect(sent['download']['max_concurrent_tasks'], 4);
+        expect(sent['download']['max_global_threads'], 11);
+        expect(sent['download']['chunk_size_mb'], 9);
+        expect(sent['download']['max_retries'], 7);
+        expect(sent['upload']['max_concurrent_tasks'], 6);
+        expect(sent['upload']['max_global_threads'], 13);
+        expect(sent['upload']['chunk_size_mb'], 8);
+        expect(sent['upload']['max_retries'], 9);
+        expect(
+          sent['conflict_strategy']['default_download_strategy'],
+          'future_download_policy',
+        );
+        expect(
+          sent['conflict_strategy']['default_upload_strategy'],
+          'future_upload_policy',
+        );
+        expect(sent['download']['custom_download_flag'], 'keep-download-flag');
+        expect(sent['download']['ask_each_time'], isTrue);
         expect(sent['upload']['custom_upload_flag'], 42);
         expect(
           sent['conflict_strategy']['custom_conflict_note'],
@@ -255,242 +315,149 @@ void main() {
           (original['upload'] as Map).keys.toSet(),
         );
         expect(_dirtyVisible(), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '20');
-        expect(_fieldText(tester, _downloadChunkKey), '10');
-        expect(_fieldText(tester, _downloadRetriesKey), '5');
-        expect(_fieldText(tester, _uploadThreadsKey), '14');
-        expect(_fieldText(tester, _uploadChunkKey), '12');
-        expect(_fieldText(tester, _uploadRetriesKey), '6');
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
+        expect(_fieldText(tester, _dirKey), r'F:\New Downloads\目录');
         expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_switchValue(tester, _skipRapidKey), isTrue);
-        expect(repo.currentConfig.downloadMaxGlobalThreads, 20);
+        expect(repo.currentConfig.downloadMaxGlobalThreads, 11);
+        expect(repo.currentConfig.downloadMaxConcurrentTasks, 4);
         expect(repo.currentConfig.uploadSkipRapidUpload, isTrue);
+        expect(
+          repo.currentConfig.rawMap['conflict_strategy'],
+          original['conflict_strategy'],
+        );
         expect(repo.currentConfig.rawMap['network'], original['network']);
+        expect(
+          repo.currentConfig.rawMap['unknown_top_level'],
+          original['unknown_top_level'],
+        );
         expect(find.text('配置保存成功'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'revert restores all new fields and switches; reload discards unsaved new-field edits and restores persisted values',
+      'saving only one upload switch keeps the directory, the other switch and every hidden legacy value untouched',
+      (tester) async {
+        final Map<String, dynamic> original = _rawWithLegacyHiddenConfig();
+        final FakeSettingsRepository repo = FakeSettingsRepository(
+          rawConfig: original,
+        );
+        await _openSettings(tester, repo: repo);
+        await _tapKey(tester, _skipRapidKey);
+        expect(_switchValue(tester, _skipHiddenKey), isFalse);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
+        expect(_dirtyVisible(), isTrue);
+        await _tapKey(tester, _saveKey);
+        expect(repo.saveCalls, 1);
+        final TransferStorageConfig saved = repo.savedConfigs.single;
+        expect(saved.downloadDir, r'D:\BaiduPCS\Downloads');
+        expect(saved.uploadSkipHiddenFiles, isFalse);
+        expect(saved.uploadSkipRapidUpload, isTrue);
+        expect(saved.downloadMaxConcurrentTasks, 4);
+        expect(saved.downloadMaxGlobalThreads, 11);
+        expect(saved.downloadChunkSizeMb, 9);
+        expect(saved.downloadMaxRetries, 7);
+        expect(saved.uploadMaxConcurrentTasks, 6);
+        expect(saved.uploadMaxGlobalThreads, 13);
+        expect(saved.uploadChunkSizeMb, 8);
+        expect(saved.uploadMaxRetries, 9);
+        expect(saved.downloadConflictStrategy, DownloadConflictStrategy.skip);
+        expect(saved.uploadConflictStrategy, UploadConflictStrategy.autoRename);
+        final Map<String, dynamic> sent =
+            jsonDecode(repo.lastSavedConfigJson!) as Map<String, dynamic>;
+        expect(sent['download']['download_dir'], r'D:\BaiduPCS\Downloads');
+        expect(sent['upload']['skip_hidden_files'], isFalse);
+        expect(sent['upload']['skip_rapid_upload'], isTrue);
+        expect(sent['download']['max_concurrent_tasks'], 4);
+        expect(sent['download']['max_global_threads'], 11);
+        expect(sent['download']['chunk_size_mb'], 9);
+        expect(sent['download']['max_retries'], 7);
+        expect(sent['upload']['max_concurrent_tasks'], 6);
+        expect(sent['upload']['max_global_threads'], 13);
+        expect(sent['upload']['chunk_size_mb'], 8);
+        expect(sent['upload']['max_retries'], 9);
+        expect(sent['conflict_strategy']['default_download_strategy'], 'skip');
+        expect(
+          sent['conflict_strategy']['default_upload_strategy'],
+          'auto_rename',
+        );
+        expect(sent['download']['custom_download_flag'], 'keep-download-flag');
+        expect(sent['upload']['custom_upload_flag'], 42);
+        expect(
+          sent['conflict_strategy']['custom_conflict_note'],
+          'keep-conflict-note',
+        );
+        expect(_dirtyVisible(), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
+        expect(
+          repo.currentConfig.downloadConflictStrategy,
+          DownloadConflictStrategy.skip,
+        );
+        expect(
+          repo.currentConfig.uploadConflictStrategy,
+          UploadConflictStrategy.autoRename,
+        );
+        expect(find.text('配置保存成功'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'revert restores directory and switches; reload discards unsaved edits and restores persisted values',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(tester, repo: repo);
-        // Revert after editing every new field/switch.
-        await _enterKey(tester, _downloadThreadsKey, '64');
-        await _enterKey(tester, _downloadChunkKey, '1');
-        await _enterKey(tester, _downloadRetriesKey, '0');
-        await _enterKey(tester, _uploadThreadsKey, '1');
-        await _enterKey(tester, _uploadChunkKey, '32');
-        await _enterKey(tester, _uploadRetriesKey, '100');
+        // Revert after editing visible fields.
+        await _enterKey(tester, _dirKey, r'X:\Edited');
         await _tapKey(tester, _skipHiddenKey);
-        await _tapKey(tester, _skipRapidKey);
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_dirtyVisible(), isTrue);
-        await _tapKey(tester, 'settings-transfer-revert');
-        expect(_fieldText(tester, _downloadThreadsKey), '8');
-        expect(_fieldText(tester, _downloadChunkKey), '16');
-        expect(_fieldText(tester, _downloadRetriesKey), '3');
-        expect(_fieldText(tester, _uploadThreadsKey), '6');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(_fieldText(tester, _uploadRetriesKey), '3');
+        await _tapKey(tester, _revertKey);
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         expect(_switchValue(tester, _skipHiddenKey), isFalse);
         expect(_switchValue(tester, _skipRapidKey), isFalse);
         expect(_dirtyVisible(), isFalse);
         expect(repo.saveCalls, 0);
 
         // Save a first change so reload has a persisted baseline to restore.
-        await _enterKey(tester, _uploadRetriesKey, '9');
-        await _tapKey(tester, 'settings-transfer-save');
-        expect(repo.saveCalls, 1);
-        expect(_fieldText(tester, _uploadRetriesKey), '9');
-        // Edit new fields/switches then reload: edits discarded.
-        await _enterKey(tester, _downloadThreadsKey, '33');
-        await _enterKey(tester, _uploadChunkKey, '20');
+        await _enterKey(tester, _dirKey, r'E:\Saved\Dir');
         await _tapKey(tester, _skipHiddenKey);
+        await _tapKey(tester, _saveKey);
+        expect(repo.saveCalls, 1);
+        expect(_fieldText(tester, _dirKey), r'E:\Saved\Dir');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isFalse);
+        expect(repo.currentConfig.downloadMaxGlobalThreads, 8);
+        // Edit visible fields then reload: edits discarded.
+        await _enterKey(tester, _dirKey, r'E:\Unsaved');
         await _tapKey(tester, _skipRapidKey);
-        expect(_dirtyVisible(), isTrue);
-        await _tapKey(tester, 'settings-transfer-reload');
-        expect(repo.loadCalls, 2);
-        expect(_fieldText(tester, _downloadThreadsKey), '8');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(_fieldText(tester, _uploadRetriesKey), '9');
+        await _tapKey(tester, _skipHiddenKey);
         expect(_switchValue(tester, _skipHiddenKey), isFalse);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
+        expect(_dirtyVisible(), isTrue);
+        await _tapKey(tester, _reloadKey);
+        expect(repo.loadCalls, 2);
+        expect(_fieldText(tester, _dirKey), r'E:\Saved\Dir');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_switchValue(tester, _skipRapidKey), isFalse);
         expect(_dirtyVisible(), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
         expect(tester.takeException(), isNull);
       },
     );
   });
 
-  group('Settings numeric local validation & save failures', () {
+  group('Settings save failures & warnings', () {
     testWidgets(
-      'download new fields reject empty/non-numeric/zero/negative/over-limit with inline errors and no FFI call',
+      'save failure keeps directory and switch inputs and dirty state, shows inline+SnackBar Core message; retry with same values succeeds without touching hidden config',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(tester, repo: repo);
-        Future<void> expectInvalid(
-          String key,
-          List<String> values,
-          String error,
-        ) async {
-          for (final String value in values) {
-            await _enterKey(tester, key, value);
-            expect(
-              _dirtyVisible(),
-              isTrue,
-              reason: '$key=$value should be dirty',
-            );
-            await _tapKey(tester, 'settings-transfer-save');
-            expect(
-              repo.saveCalls,
-              0,
-              reason: 'invalid $key=$value must not save',
-            );
-            expect(
-              _fieldError(tester, key),
-              error,
-              reason: '$key=$value error',
-            );
-            expect(_fieldText(tester, key), value, reason: 'input preserved');
-          }
-          await _tapKey(tester, 'settings-transfer-revert');
-          expect(_fieldError(tester, key), isNull);
-        }
-
-        await expectInvalid(_downloadThreadsKey, <String>[
-          '',
-          'abc',
-          '0',
-          '-1',
-          '65',
-        ], '最大全局下载线程数必须为 1–64 的整数');
-        await expectInvalid(_downloadChunkKey, <String>[
-          '',
-          '1.5',
-          '0',
-          '-2',
-          '33',
-        ], '下载分片大小必须为 1–32 的整数（MB）');
-        await expectInvalid(_downloadRetriesKey, <String>[
-          '',
-          'x',
-          '-1',
-          '101',
-        ], '下载失败重试次数必须为 0–100 的整数');
-        expect(repo.saveCalls, 0);
-        expect(_dirtyVisible(), isFalse);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'upload new fields reject empty/non-numeric/below-min/over-limit with inline errors and no FFI call',
-      (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository();
-        await _openSettings(tester, repo: repo);
-        Future<void> expectInvalid(
-          String key,
-          List<String> values,
-          String error,
-        ) async {
-          for (final String value in values) {
-            await _enterKey(tester, key, value);
-            expect(
-              _dirtyVisible(),
-              isTrue,
-              reason: '$key=$value should be dirty',
-            );
-            await _tapKey(tester, 'settings-transfer-save');
-            expect(
-              repo.saveCalls,
-              0,
-              reason: 'invalid $key=$value must not save',
-            );
-            expect(
-              _fieldError(tester, key),
-              error,
-              reason: '$key=$value error',
-            );
-            expect(_fieldText(tester, key), value);
-          }
-          await _tapKey(tester, 'settings-transfer-revert');
-        }
-
-        await expectInvalid(_uploadThreadsKey, <String>[
-          '',
-          'abc',
-          '0',
-          '-3',
-          '65',
-        ], '最大全局上传线程数必须为 1–64 的整数');
-        await expectInvalid(_uploadChunkKey, <String>[
-          '',
-          'z',
-          '0',
-          '3',
-          '33',
-        ], '上传分片大小必须为 4–32 的整数（MB）');
-        await expectInvalid(_uploadRetriesKey, <String>[
-          '',
-          'NaN',
-          '-1',
-          '101',
-        ], '上传失败重试次数必须为 0–100 的整数');
-        expect(repo.saveCalls, 0);
-        expect(_dirtyVisible(), isFalse);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'boundary-valid new values are accepted together and saved: threads 1/64, chunks lower/32, retries 0/100, switches true',
-      (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository();
-        await _openSettings(tester, repo: repo);
-        await _enterKey(tester, _downloadThreadsKey, '1');
-        await _enterKey(tester, _downloadChunkKey, '1');
-        await _enterKey(tester, _downloadRetriesKey, '0');
-        await _enterKey(tester, _uploadThreadsKey, '64');
-        await _enterKey(tester, _uploadChunkKey, '32');
-        await _enterKey(tester, _uploadRetriesKey, '100');
-        await _tapKey(tester, _skipHiddenKey);
-        await _tapKey(tester, _skipRapidKey);
-        await _tapKey(tester, 'settings-transfer-save');
-        expect(repo.saveCalls, 1);
-        expect(repo.savedConfigs.single.downloadMaxGlobalThreads, 1);
-        expect(repo.savedConfigs.single.downloadChunkSizeMb, 1);
-        expect(repo.savedConfigs.single.downloadMaxRetries, 0);
-        expect(repo.savedConfigs.single.uploadMaxGlobalThreads, 64);
-        expect(repo.savedConfigs.single.uploadChunkSizeMb, 32);
-        expect(repo.savedConfigs.single.uploadMaxRetries, 100);
-        expect(repo.savedConfigs.single.uploadSkipHiddenFiles, isTrue);
-        expect(repo.savedConfigs.single.uploadSkipRapidUpload, isTrue);
-        expect(_dirtyVisible(), isFalse);
-        expect(_fieldError(tester, _downloadThreadsKey), isNull);
-        expect(_fieldError(tester, _uploadChunkKey), isNull);
-        expect(_fieldText(tester, _downloadRetriesKey), '0');
-        expect(_fieldText(tester, _uploadRetriesKey), '100');
-        expect(_switchValue(tester, _skipHiddenKey), isTrue);
-        expect(_switchValue(tester, _skipRapidKey), isTrue);
-        expect(find.text('配置保存成功'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'save failure keeps all new inputs/switches and dirty state, shows inline+SnackBar Core message; retry with same values succeeds',
-      (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository();
-        await _openSettings(tester, repo: repo);
-        await _enterKey(tester, _downloadThreadsKey, '25');
-        await _enterKey(tester, _downloadChunkKey, '12');
-        await _enterKey(tester, _downloadRetriesKey, '8');
-        await _enterKey(tester, _uploadThreadsKey, '18');
-        await _enterKey(tester, _uploadChunkKey, '20');
-        await _enterKey(tester, _uploadRetriesKey, '7');
+        final String beforeJson = repo.rawJson;
+        await _enterKey(tester, _dirKey, r'E:\Keep\Downloads');
         await _tapKey(tester, _skipHiddenKey);
         await _tapKey(tester, _skipRapidKey);
         repo.saveError = const CoreException(
@@ -498,7 +465,7 @@ void main() {
           message: '只读模式禁止修改配置',
           retryable: false,
         );
-        await _tapKey(tester, 'settings-transfer-save');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 1);
         expect(_key('settings-transfer-save-error'), findsOneWidget);
         expect(
@@ -507,27 +474,26 @@ void main() {
         );
         expect(find.text('只读模式禁止修改配置'), findsWidgets);
         expect(_dirtyVisible(), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-reload'), isTrue);
-        expect(_fieldEnabled(tester, _downloadThreadsKey), isTrue);
-        expect(_fieldText(tester, _downloadThreadsKey), '25');
-        expect(_fieldText(tester, _downloadChunkKey), '12');
-        expect(_fieldText(tester, _downloadRetriesKey), '8');
-        expect(_fieldText(tester, _uploadThreadsKey), '18');
-        expect(_fieldText(tester, _uploadChunkKey), '20');
-        expect(_fieldText(tester, _uploadRetriesKey), '7');
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
+        expect(_buttonEnabled(tester, _revertKey), isTrue);
+        expect(_buttonEnabled(tester, _reloadKey), isTrue);
+        expect(_fieldEnabled(tester, _dirKey), isTrue);
+        expect(_switchEnabled(tester, _skipHiddenKey), isTrue);
+        expect(_fieldText(tester, _dirKey), r'E:\Keep\Downloads');
         expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_switchValue(tester, _skipRapidKey), isTrue);
-        expect(_switchEnabled(tester, _skipHiddenKey), isTrue);
+        expect(repo.rawJson, beforeJson);
         expect(repo.currentConfig.downloadMaxGlobalThreads, 8);
         // Retry (same inputs) succeeds.
         repo.saveError = null;
-        await _tapKey(tester, 'settings-transfer-save');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 2);
-        expect(repo.savedConfigs.last.downloadMaxGlobalThreads, 25);
+        expect(repo.savedConfigs.last.downloadDir, r'E:\Keep\Downloads');
         expect(repo.savedConfigs.last.uploadSkipHiddenFiles, isTrue);
         expect(repo.savedConfigs.last.uploadSkipRapidUpload, isTrue);
+        expect(repo.savedConfigs.last.downloadMaxConcurrentTasks, 3);
+        expect(repo.savedConfigs.last.downloadMaxGlobalThreads, 8);
+        expect(repo.savedConfigs.last.uploadMaxGlobalThreads, 6);
         expect(_key('settings-transfer-save-error'), findsNothing);
         expect(_dirtyVisible(), isFalse);
         expect(find.text('配置保存成功'), findsOneWidget);
@@ -536,70 +502,84 @@ void main() {
     );
 
     testWidgets(
-      'valid=false warning persists while editing other new fields/switches, then clears on a valid save and on reset',
+      'valid=false warning persists while editing switches, clears on revert and on reset; reset keeps the saved directory and switches while applying only recommended download parameters',
       (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository()
-          ..saveResultOverride = const ConfigSaveResult(
-            message: '配置保存成功',
-            valid: false,
-            exists: true,
-            isWritable: true,
-            isDirectory: true,
-            isMount: false,
-            validationMessage: '下载目录不可写，已保存配置',
-            details: r'D:\BaiduPCS\Downloads',
-          );
+        final Map<String, dynamic> original = _rawWithLegacyHiddenConfig();
+        final FakeSettingsRepository repo =
+            FakeSettingsRepository(rawConfig: original)
+              ..saveResultOverride = const ConfigSaveResult(
+                message: '配置保存成功',
+                valid: false,
+                exists: true,
+                isWritable: true,
+                isDirectory: true,
+                isMount: false,
+                validationMessage: '下载目录不可写，已保存配置',
+                details: r'D:\BaiduPCS\Downloads',
+              );
         await _openSettings(tester, repo: repo);
-        await _enterKey(tester, _downloadThreadsKey, '20');
-        await _tapKey(tester, 'settings-transfer-save');
+        await _tapKey(tester, _skipHiddenKey);
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 1);
         expect(_warningVisible(), isTrue);
         expect(find.text('下载目录不可写，已保存配置'), findsOneWidget);
         expect(find.text('已保存，但有需要检查的警告'), findsOneWidget);
         expect(_dirtyVisible(), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '20');
-        // Editing another new field keeps the old directory warning.
-        await _enterKey(tester, _uploadThreadsKey, '17');
-        expect(_dirtyVisible(), isTrue);
-        expect(_warningVisible(), isTrue);
-        // Toggling a switch also keeps the warning; revert restores baseline+warning cleared per old behavior.
-        await _tapKey(tester, _skipHiddenKey);
-        expect(_warningVisible(), isTrue);
-        await _tapKey(tester, 'settings-transfer-revert');
-        expect(_fieldText(tester, _uploadThreadsKey), '6');
-        expect(_switchValue(tester, _skipHiddenKey), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '20');
-        expect(_warningVisible(), isFalse);
-        expect(_dirtyVisible(), isFalse);
-
-        // Save warning again, edit a new field, then reset: warning + dirty clear.
-        await _enterKey(tester, _uploadChunkKey, '12');
-        await _tapKey(tester, 'settings-transfer-save');
-        expect(repo.saveCalls, 2);
-        expect(_warningVisible(), isTrue);
-        await _enterKey(tester, _downloadRetriesKey, '9');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        // Editing another switch keeps the old directory warning.
         await _tapKey(tester, _skipRapidKey);
         expect(_dirtyVisible(), isTrue);
         expect(_warningVisible(), isTrue);
+        // Revert restores the saved baseline and clears the warning.
+        await _tapKey(tester, _revertKey);
+        expect(_switchValue(tester, _skipRapidKey), isFalse);
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_warningVisible(), isFalse);
+        expect(_dirtyVisible(), isFalse);
+
+        // Save warning again with both switches, then edit one without saving.
+        await _tapKey(tester, _skipRapidKey);
+        await _tapKey(tester, _saveKey);
+        expect(repo.saveCalls, 2);
+        expect(_warningVisible(), isTrue);
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
+        await _tapKey(tester, _skipHiddenKey);
+        expect(_dirtyVisible(), isTrue);
+        expect(_warningVisible(), isTrue);
+        _useRecommendedBasedOnCurrent(repo);
         await _tapKey(tester, _resetButtonKey);
         expect(_key(_resetDialogKey), findsOneWidget);
-        expect(find.textContaining('未保存的修改会丢失'), findsOneWidget);
-        expect(find.textContaining('只读透传项'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: _key(_resetDialogKey),
-            matching: find.textContaining('立即应用'),
-          ),
-          findsOneWidget,
-        );
+        expect(find.text('恢复推荐配置？'), findsOneWidget);
+        expect(_key(_resetCancelKey), findsOneWidget);
+        expect(_key(_resetConfirmKey), findsOneWidget);
         await _tapKey(tester, _resetConfirmKey);
         expect(repo.resetCalls, 1);
         expect(_warningVisible(), isFalse);
         expect(_dirtyVisible(), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '15');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(_fieldText(tester, _downloadRetriesKey), '3');
-        expect(_switchValue(tester, _skipRapidKey), isFalse);
+        // Persisted directory and switches are preserved; the unsaved switch
+        // toggle is discarded and the old warning is cleared.
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
+        expect(
+          repo.currentConfig.downloadMaxGlobalThreads,
+          kDefaultDownloadMaxGlobalThreads,
+        );
+        expect(
+          repo.currentConfig.downloadChunkSizeMb,
+          kDefaultDownloadChunkSizeMb,
+        );
+        expect(repo.currentConfig.downloadMaxConcurrentTasks, 5);
+        expect(repo.currentConfig.downloadMaxRetries, 7);
+        expect(
+          repo.currentConfig.downloadConflictStrategy,
+          DownloadConflictStrategy.skip,
+        );
+        expect(
+          repo.currentConfig.uploadConflictStrategy,
+          UploadConflictStrategy.autoRename,
+        );
         expect(find.text('已恢复推荐配置并立即应用'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -608,117 +588,120 @@ void main() {
 
   group('Settings reset to recommended', () {
     testWidgets(
-      'reset button opens confirmation; cancel sends no request and keeps edits/dirty; confirm clears dirty/warning, applies full config and shows SnackBar',
+      'reset button opens confirmation; cancel sends no request and keeps edits/dirty; confirm applies only recommended download params and keeps saved directory/switches/conflict rules; a later save keeps hidden values',
       (tester) async {
-        final FakeSettingsRepository repo = FakeSettingsRepository();
+        final Map<String, dynamic> original = _rawWithLegacyHiddenConfig();
+        final FakeSettingsRepository repo = FakeSettingsRepository(
+          rawConfig: original,
+        );
         await _openSettings(tester, repo: repo);
-        await _enterKey(
-          tester,
-          'settings-transfer-dir-field',
-          r'F:\Custom\Dir',
-        );
-        await _enterKey(tester, _downloadThreadsKey, '30');
-        await _enterKey(tester, _downloadChunkKey, '20');
-        await _enterKey(tester, _downloadRetriesKey, '9');
-        await _enterKey(tester, _uploadThreadsKey, '30');
-        await _enterKey(tester, _uploadChunkKey, '22');
-        await _enterKey(tester, _uploadRetriesKey, '20');
+        // Persist a custom directory and switch so reset has a visible saved
+        // baseline to preserve.
+        await _enterKey(tester, _dirKey, r'F:\Custom\Dir');
         await _tapKey(tester, _skipHiddenKey);
+        await _tapKey(tester, _saveKey);
+        expect(repo.saveCalls, 1);
+        expect(repo.currentConfig.downloadDir, r'F:\Custom\Dir');
+        expect(repo.currentConfig.uploadSkipHiddenFiles, isTrue);
+        // Unsaved edits across the visible controls.
+        await _enterKey(tester, _dirKey, r'F:\Unsaved\Dir');
         await _tapKey(tester, _skipRapidKey);
-        await _tapKey(tester, 'settings-transfer-download-strategy-skip');
-        await _tapKey(tester, 'settings-transfer-upload-strategy-auto_rename');
-        await _enterKey(
-          tester,
-          'settings-transfer-download-concurrency-field',
-          '10',
-        );
-        await _enterKey(
-          tester,
-          'settings-transfer-upload-concurrency-field',
-          '9',
-        );
         expect(_dirtyVisible(), isTrue);
         // Cancel path.
         await _tapKey(tester, _resetButtonKey);
         expect(_key(_resetDialogKey), findsOneWidget);
         expect(find.text('恢复推荐配置？'), findsOneWidget);
-        expect(find.textContaining('未保存的修改会丢失'), findsOneWidget);
-        expect(find.textContaining('只读透传项'), findsOneWidget);
         expect(_key(_resetCancelKey), findsOneWidget);
+        expect(_key(_resetConfirmKey), findsOneWidget);
         await _tapKey(tester, _resetCancelKey);
         expect(_key(_resetDialogKey), findsNothing);
         expect(repo.resetCalls, 0);
         expect(_dirtyVisible(), isTrue);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'F:\Custom\Dir',
-        );
-        expect(_fieldText(tester, _downloadThreadsKey), '30');
-        expect(_fieldText(tester, _uploadChunkKey), '22');
+        expect(_fieldText(tester, _dirKey), r'F:\Unsaved\Dir');
         expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
         // Confirm path.
+        _useRecommendedBasedOnCurrent(repo);
         await _tapKey(tester, _resetButtonKey);
         await _tapKey(tester, _resetConfirmKey);
         expect(repo.resetCalls, 1);
         expect(find.text('已恢复推荐配置并立即应用'), findsOneWidget);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
-        expect(_fieldText(tester, _downloadThreadsKey), '15');
-        expect(_fieldText(tester, _downloadChunkKey), '5');
-        expect(_fieldText(tester, _downloadRetriesKey), '3');
-        expect(_fieldText(tester, _uploadThreadsKey), '10');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(_fieldText(tester, _uploadRetriesKey), '3');
-        expect(
-          _fieldText(tester, 'settings-transfer-download-concurrency-field'),
-          '5',
-        );
-        expect(
-          _fieldText(tester, 'settings-transfer-upload-concurrency-field'),
-          '5',
-        );
-        expect(_switchValue(tester, _skipHiddenKey), isFalse);
+        expect(_fieldText(tester, _dirKey), r'F:\Custom\Dir');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_switchValue(tester, _skipRapidKey), isFalse);
-        expect(
-          _chipSelected(
-            tester,
-            'settings-transfer-download-strategy-overwrite',
-          ),
-          isTrue,
-        );
-        expect(
-          _chipSelected(
-            tester,
-            'settings-transfer-upload-strategy-smart_dedup',
-          ),
-          isTrue,
-        );
         expect(_dirtyVisible(), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
         expect(_buttonEnabled(tester, _resetButtonKey), isTrue);
         expect(_warningVisible(), isFalse);
-        expect(repo.saveCalls, 0);
+        expect(repo.saveCalls, 1);
         expect(repo.loadCalls, 1);
         expect(repo.resetCalls, 1);
-        // Read-only passthrough fields now follow the full returned recommended config:
-        // save one new edit and inspect the sent JSON.
-        await _enterKey(tester, _downloadThreadsKey, '16');
-        await _tapKey(tester, 'settings-transfer-save');
+        // Hidden download recommended parameters changed; all other hidden
+        // values (including conflict strategies) stay untouched.
+        expect(
+          repo.currentConfig.downloadMaxGlobalThreads,
+          kDefaultDownloadMaxGlobalThreads,
+        );
+        expect(
+          repo.currentConfig.downloadChunkSizeMb,
+          kDefaultDownloadChunkSizeMb,
+        );
+        expect(repo.currentConfig.downloadMaxConcurrentTasks, 5);
+        expect(repo.currentConfig.downloadMaxRetries, 7);
+        expect(repo.currentConfig.uploadMaxGlobalThreads, 13);
+        expect(repo.currentConfig.uploadMaxConcurrentTasks, 6);
+        expect(repo.currentConfig.uploadChunkSizeMb, 8);
+        expect(repo.currentConfig.uploadMaxRetries, 9);
+        expect(
+          repo.currentConfig.downloadConflictStrategy,
+          DownloadConflictStrategy.skip,
+        );
+        expect(
+          repo.currentConfig.uploadConflictStrategy,
+          UploadConflictStrategy.autoRename,
+        );
+        // A later save of a visible edit serializes the reset hidden baseline
+        // plus the new visible values, leaving unknown fields intact.
+        await _tapKey(tester, _skipRapidKey);
+        await _tapKey(tester, _saveKey);
+        expect(repo.saveCalls, 2);
         final Map<String, dynamic> sent =
             jsonDecode(repo.lastSavedConfigJson!) as Map<String, dynamic>;
-        expect(sent['download']['max_global_threads'], 16);
-        expect(sent['download']['chunk_size_mb'], 5);
+        expect(sent['download']['download_dir'], r'F:\Custom\Dir');
+        expect(sent['upload']['skip_hidden_files'], isTrue);
+        expect(sent['upload']['skip_rapid_upload'], isTrue);
         expect(
-          sent['download']['custom_download_flag'],
-          'recommended-download-flag',
+          sent['download']['max_global_threads'],
+          kDefaultDownloadMaxGlobalThreads,
         );
-        expect(sent['server']['port'], 18888);
-        expect(sent['unknown_top_level']['label'], '推荐配置默认透传值');
-        expect(sent['download']['ask_each_time'], isTrue);
-        expect(sent['download']['max_retries'], 3);
+        expect(sent['download']['chunk_size_mb'], kDefaultDownloadChunkSizeMb);
+        expect(sent['download']['max_concurrent_tasks'], 5);
+        expect(sent['download']['max_retries'], 7);
+        expect(sent['download']['custom_download_flag'], 'keep-download-flag');
+        expect(sent['upload']['max_global_threads'], 13);
+        expect(sent['upload']['max_concurrent_tasks'], 6);
+        expect(sent['upload']['chunk_size_mb'], 8);
+        expect(sent['upload']['max_retries'], 9);
+        expect(sent['upload']['custom_upload_flag'], 42);
+        expect(sent['conflict_strategy']['default_download_strategy'], 'skip');
+        expect(
+          sent['conflict_strategy']['default_upload_strategy'],
+          'auto_rename',
+        );
+        expect(
+          sent['conflict_strategy']['custom_conflict_note'],
+          'keep-conflict-note',
+        );
+        for (final String key in <String>[
+          'server',
+          'network',
+          'filesystem',
+          'ui',
+          'unknown_top_level',
+        ]) {
+          expect(sent[key], original[key], reason: 'preserved section $key');
+        }
         expect(tester.takeException(), isNull);
       },
     );
@@ -728,7 +711,7 @@ void main() {
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(tester, repo: repo);
-        await _enterKey(tester, _downloadThreadsKey, '40');
+        await _enterKey(tester, _dirKey, r'E:\Unsaved\Dir');
         await _tapKey(tester, _skipRapidKey);
         expect(_dirtyVisible(), isTrue);
         repo.latency = const Duration(milliseconds: 500);
@@ -763,48 +746,37 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(_fieldEnabled(tester, 'settings-transfer-dir-field'), isFalse);
-        expect(_fieldEnabled(tester, _downloadThreadsKey), isFalse);
-        expect(_fieldEnabled(tester, _uploadChunkKey), isFalse);
+        expect(_fieldEnabled(tester, _dirKey), isFalse);
         expect(_switchEnabled(tester, _skipHiddenKey), isFalse);
         expect(_switchEnabled(tester, _skipRapidKey), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-reload'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
+        expect(_buttonEnabled(tester, _reloadKey), isFalse);
         expect(_buttonEnabled(tester, _resetButtonKey), isFalse);
-        expect(
-          _chipSelected(
-            tester,
-            'settings-transfer-download-strategy-overwrite',
-          ),
-          isTrue,
-        );
-        final ChoiceChip skipChip = tester.widget<ChoiceChip>(
-          _key('settings-transfer-download-strategy-skip'),
-        );
-        expect(skipChip.onSelected, isNull);
         // Duplicate taps while busy must not start another reset.
         await tester.tap(_key(_resetButtonKey), warnIfMissed: false);
         await tester.pump(const Duration(milliseconds: 10));
         expect(repo.resetCalls, 1);
-        // Input still shows the unsaved edit during loading.
-        expect(_fieldText(tester, _downloadThreadsKey), '40');
+        // Visible edits still show during loading.
+        expect(_fieldText(tester, _dirKey), r'E:\Unsaved\Dir');
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pumpAndSettle();
         expect(repo.resetCalls, 1);
         expect(_dirtyVisible(), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '15');
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         expect(_switchValue(tester, _skipRapidKey), isFalse);
-        expect(_fieldEnabled(tester, _downloadThreadsKey), isTrue);
+        expect(_fieldEnabled(tester, _dirKey), isTrue);
+        expect(_switchEnabled(tester, _skipRapidKey), isTrue);
         expect(_buttonEnabled(tester, _resetButtonKey), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
         expect(find.text('已恢复推荐配置并立即应用'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'reset failure keeps inputs/dirty/warning, shows inline+SnackBar Core message; retry succeeds and clears the reset error',
+      'reset failure keeps inputs/dirty/warning and hidden config, shows inline+SnackBar Core message; retry succeeds and clears the reset error',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository()
           ..saveResultOverride = const ConfigSaveResult(
@@ -819,14 +791,15 @@ void main() {
           );
         await _openSettings(tester, repo: repo);
         // Establish a saved-with-warning baseline first.
-        await _enterKey(tester, 'settings-transfer-dir-field', r'E:\Saved\Dir');
-        await _tapKey(tester, 'settings-transfer-save');
+        await _enterKey(tester, _dirKey, r'E:\Saved\Dir');
+        await _tapKey(tester, _saveKey);
         expect(_warningVisible(), isTrue);
-        // Unsaved edits across new fields/switches.
-        await _enterKey(tester, _downloadThreadsKey, '33');
-        await _enterKey(tester, _uploadChunkKey, '18');
+        // Unsaved edits across both switches (directory edits would clear the
+        // warning).
         await _tapKey(tester, _skipHiddenKey);
+        await _tapKey(tester, _skipRapidKey);
         expect(_dirtyVisible(), isTrue);
+        final String rawBeforeReset = repo.rawJson;
         repo.resetError = const CoreException(
           code: 'readonly_mode',
           message: '只读模式禁止恢复推荐配置',
@@ -844,33 +817,51 @@ void main() {
         expect(_buttonEnabled(tester, _resetButtonKey), isTrue);
         expect(_dirtyVisible(), isTrue);
         expect(_warningVisible(), isTrue);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'E:\Saved\Dir',
-        );
-        expect(_fieldText(tester, _downloadThreadsKey), '33');
-        expect(_fieldText(tester, _uploadChunkKey), '18');
+        expect(_fieldText(tester, _dirKey), r'E:\Saved\Dir');
         expect(_switchValue(tester, _skipHiddenKey), isTrue);
-        expect(_fieldEnabled(tester, _downloadThreadsKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
+        expect(_fieldEnabled(tester, _dirKey), isTrue);
         expect(_switchEnabled(tester, _skipHiddenKey), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isTrue);
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
+        expect(_buttonEnabled(tester, _revertKey), isTrue);
+        expect(repo.rawJson, rawBeforeReset);
         expect(repo.currentConfig.downloadMaxGlobalThreads, 8);
         // Retry after clearing error.
         repo.resetError = null;
+        _useRecommendedBasedOnCurrent(repo);
         await _tapKey(tester, _resetButtonKey);
         await _tapKey(tester, _resetConfirmKey);
         expect(repo.resetCalls, 2);
         expect(_key('settings-transfer-reset-error'), findsNothing);
         expect(_dirtyVisible(), isFalse);
         expect(_warningVisible(), isFalse);
-        expect(_fieldText(tester, _downloadThreadsKey), '15');
-        expect(_fieldText(tester, _uploadChunkKey), '4');
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
+        // Saved directory and saved switches stay; unsaved switch edits are
+        // discarded. Hidden recommended download values now follow the reset.
+        expect(_fieldText(tester, _dirKey), r'E:\Saved\Dir');
         expect(_switchValue(tester, _skipHiddenKey), isFalse);
+        expect(_switchValue(tester, _skipRapidKey), isFalse);
+        expect(
+          repo.currentConfig.downloadMaxGlobalThreads,
+          kDefaultDownloadMaxGlobalThreads,
+        );
+        expect(
+          repo.currentConfig.downloadChunkSizeMb,
+          kDefaultDownloadChunkSizeMb,
+        );
+        expect(repo.currentConfig.downloadMaxConcurrentTasks, 5);
+        expect(repo.currentConfig.downloadMaxRetries, 3);
+        expect(repo.currentConfig.uploadMaxGlobalThreads, 6);
+        expect(repo.currentConfig.uploadMaxConcurrentTasks, 2);
+        expect(repo.currentConfig.uploadChunkSizeMb, 4);
+        expect(repo.currentConfig.uploadMaxRetries, 3);
+        expect(
+          repo.currentConfig.downloadConflictStrategy,
+          DownloadConflictStrategy.overwrite,
+        );
+        expect(
+          repo.currentConfig.uploadConflictStrategy,
+          UploadConflictStrategy.smartDedupe,
+        );
         expect(find.text('已恢复推荐配置并立即应用'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -905,27 +896,22 @@ void main() {
           1,
           reason: 'picking never reloads/replaces baseline',
         );
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'E:\Picked\Shared Folder',
-        );
+        expect(_fieldText(tester, _dirKey), r'E:\Picked\Shared Folder');
         expect(_dirtyVisible(), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isTrue);
-        expect(_fieldError(tester, 'settings-transfer-dir-field'), isNull);
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
+        expect(_buttonEnabled(tester, _revertKey), isTrue);
+        expect(_fieldError(tester, _dirKey), isNull);
         // Cancel/undo still restores the loaded dir without any FFI call.
-        await _tapKey(tester, 'settings-transfer-revert');
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
+        await _tapKey(tester, _revertKey);
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         expect(_dirtyVisible(), isFalse);
         expect(repo.saveCalls, 0);
-        // Pick again and manually save: the picked trimmed path is sent.
+        // Pick again and manually save: the picked trimmed path is sent while
+        // hidden legacy settings stay at their loaded values.
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 2);
         expect(_dirtyVisible(), isTrue);
-        await _tapKey(tester, 'settings-transfer-save');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 1);
         expect(
           repo.savedConfigs.single.downloadDir,
@@ -934,6 +920,24 @@ void main() {
         final Map<String, dynamic> sent =
             jsonDecode(repo.lastSavedConfigJson!) as Map<String, dynamic>;
         expect(sent['download']['download_dir'], r'E:\Picked\Shared Folder');
+        expect(sent['download']['max_concurrent_tasks'], 3);
+        expect(sent['download']['max_global_threads'], 8);
+        expect(sent['download']['chunk_size_mb'], 16);
+        expect(sent['download']['max_retries'], 3);
+        expect(sent['upload']['max_concurrent_tasks'], 2);
+        expect(sent['upload']['max_global_threads'], 6);
+        expect(sent['upload']['chunk_size_mb'], 4);
+        expect(sent['upload']['max_retries'], 3);
+        expect(sent['upload']['skip_hidden_files'], isFalse);
+        expect(sent['upload']['skip_rapid_upload'], isFalse);
+        expect(
+          sent['conflict_strategy']['default_download_strategy'],
+          'overwrite',
+        );
+        expect(
+          sent['conflict_strategy']['default_upload_strategy'],
+          'smart_dedup',
+        );
         expect(sent['download']['custom_download_flag'], 'keep-download-flag');
         expect(_dirtyVisible(), isFalse);
         expect(tester.takeException(), isNull);
@@ -960,52 +964,40 @@ void main() {
         result = null;
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 1);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         expect(_dirtyVisible(), isFalse);
         expect(repo.saveCalls, 0);
         // Whitespace-only selection is ignored like cancel.
         result = '   \n';
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 2);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         expect(_dirtyVisible(), isFalse);
-        // Dirty from another new field; cancel keeps that dirty state.
-        await _enterKey(tester, _downloadThreadsKey, '22');
+        // Dirty from another visible field; cancel keeps that dirty state.
+        await _tapKey(tester, _skipHiddenKey);
         result = null;
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 3);
-        expect(_fieldText(tester, _downloadThreadsKey), '22');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_dirtyVisible(), isTrue);
         // Picker exception: SnackBar localized, original dir and dirty/input preserved.
         error = StateError('permission denied by fake native picker');
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 4);
         expect(find.text('无法打开目录选择器，请检查系统权限或直接输入路径'), findsOneWidget);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
-        expect(_fieldText(tester, _downloadThreadsKey), '22');
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
         expect(_dirtyVisible(), isTrue);
         expect(_buttonEnabled(tester, _pickerButtonKey), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
-        expect(_fieldEnabled(tester, 'settings-transfer-dir-field'), isTrue);
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
+        expect(_fieldEnabled(tester, _dirKey), isTrue);
         expect(repo.saveCalls, 0);
         // After error, picking a valid path still works.
         error = null;
         result = r'  G:\After\Error  ';
         await _tapKey(tester, _pickerButtonKey);
         expect(pickerCalls, 5);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'G:\After\Error',
-        );
+        expect(_fieldText(tester, _dirKey), r'G:\After\Error');
         expect(_dirtyVisible(), isTrue);
         expect(repo.saveCalls, 0);
         expect(tester.takeException(), isNull);
@@ -1031,23 +1023,13 @@ void main() {
         await tester.pump();
         expect(pickerCalls, 1);
         expect(_buttonEnabled(tester, _pickerButtonKey), isFalse);
-        expect(_fieldEnabled(tester, 'settings-transfer-dir-field'), isFalse);
-        expect(_fieldEnabled(tester, _downloadThreadsKey), isFalse);
-        expect(_fieldEnabled(tester, _uploadChunkKey), isFalse);
+        expect(_fieldEnabled(tester, _dirKey), isFalse);
         expect(_switchEnabled(tester, _skipHiddenKey), isFalse);
         expect(_switchEnabled(tester, _skipRapidKey), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-revert'), isFalse);
-        expect(_buttonEnabled(tester, 'settings-transfer-reload'), isFalse);
+        expect(_buttonEnabled(tester, _saveKey), isFalse);
+        expect(_buttonEnabled(tester, _revertKey), isFalse);
+        expect(_buttonEnabled(tester, _reloadKey), isFalse);
         expect(_buttonEnabled(tester, _resetButtonKey), isFalse);
-        expect(
-          tester
-              .widget<ChoiceChip>(
-                _key('settings-transfer-upload-strategy-overwrite'),
-              )
-              .onSelected,
-          isNull,
-        );
         expect(
           tester
               .widget<Text>(
@@ -1074,21 +1056,16 @@ void main() {
         expect(pickerCalls, 1);
         expect(repo.saveCalls, 0);
         // Original value remains until the picker resolves.
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
-        );
+        expect(_fieldText(tester, _dirKey), r'D:\BaiduPCS\Downloads');
         completer.complete(r'  H:\Resolved\Folder  ');
         await tester.pumpAndSettle();
         expect(pickerCalls, 1);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'H:\Resolved\Folder',
-        );
+        expect(_fieldText(tester, _dirKey), r'H:\Resolved\Folder');
         expect(_dirtyVisible(), isTrue);
-        expect(_fieldEnabled(tester, 'settings-transfer-dir-field'), isTrue);
+        expect(_fieldEnabled(tester, _dirKey), isTrue);
+        expect(_switchEnabled(tester, _skipHiddenKey), isTrue);
         expect(_buttonEnabled(tester, _pickerButtonKey), isTrue);
-        expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
+        expect(_buttonEnabled(tester, _saveKey), isTrue);
         expect(_buttonEnabled(tester, _resetButtonKey), isTrue);
         expect(repo.saveCalls, 0);
         expect(tester.takeException(), isNull);
@@ -1096,9 +1073,9 @@ void main() {
     );
   });
 
-  group('Settings expanded layout', () {
+  group('Settings responsive layout', () {
     testWidgets(
-      'phone 400x860 with picker shows new groups/fields/switches without overflow; invalid range inline, reset dialog usable, valid save works',
+      'phone 400x860 with picker shows directory/upload options/switches/reset without overflow; blank-dir inline error, reset dialog usable, valid save works and reset preserves visible state',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(
@@ -1110,17 +1087,14 @@ void main() {
         expect(_key('settings-transfer-section'), findsOneWidget);
         expect(_key(_pickerButtonKey), findsOneWidget);
         expect(tester.takeException(), isNull);
+        _expectOnlyVisibleTransferControls(tester);
 
-        // All new fields/switch keys are reachable in the narrow layout.
+        // Visible controls are reachable in the narrow layout.
         for (final String key in <String>[
-          _downloadThreadsKey,
-          _downloadChunkKey,
-          _downloadRetriesKey,
-          _uploadThreadsKey,
-          _uploadChunkKey,
-          _uploadRetriesKey,
+          _dirKey,
           _skipHiddenKey,
           _skipRapidKey,
+          _resetButtonKey,
         ]) {
           await _ensureVisible(tester, _key(key));
           expect(_key(key), findsOneWidget);
@@ -1132,40 +1106,36 @@ void main() {
         }
         // Picker layout on phone: selecting fills the field.
         await _tapKey(tester, _pickerButtonKey);
-        expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'I:\Phone\Picked',
-        );
+        expect(_fieldText(tester, _dirKey), r'I:\Phone\Picked');
         expect(_dirtyVisible(), isTrue);
         expect(tester.takeException(), isNull);
-        // Invalid new field inline error at phone width (no overflow with range/error text).
-        await _enterKey(tester, _downloadThreadsKey, '65');
-        await _enterKey(tester, _uploadChunkKey, '3');
-        await _tapKey(tester, 'settings-transfer-save');
+        // Invalid blank directory at phone width shows inline error and does
+        // not save.
+        await _enterKey(tester, _dirKey, '   ');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 0);
-        expect(
-          _fieldError(tester, _downloadThreadsKey),
-          '最大全局下载线程数必须为 1–64 的整数',
-        );
-        expect(_fieldError(tester, _uploadChunkKey), '上传分片大小必须为 4–32 的整数（MB）');
+        expect(_fieldError(tester, _dirKey), '下载目录不能为空');
+        expect(find.text('下载目录不能为空'), findsOneWidget);
         expect(tester.takeException(), isNull);
-        // Fix values, toggle switches, save successfully on phone.
-        await _enterKey(tester, _downloadThreadsKey, '4');
-        await _enterKey(tester, _uploadChunkKey, '24');
+        // Fix directory, toggle switches, save successfully on phone.
+        await _enterKey(tester, _dirKey, r'I:\Phone\Picked');
+        expect(_fieldError(tester, _dirKey), isNull);
         await _tapKey(tester, _skipHiddenKey);
         await _tapKey(tester, _skipRapidKey);
-        await _tapKey(tester, 'settings-transfer-save');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 1);
         expect(repo.savedConfigs.single.downloadDir, r'I:\Phone\Picked');
-        expect(repo.savedConfigs.single.downloadMaxGlobalThreads, 4);
-        expect(repo.savedConfigs.single.uploadChunkSizeMb, 24);
         expect(repo.savedConfigs.single.uploadSkipHiddenFiles, isTrue);
         expect(repo.savedConfigs.single.uploadSkipRapidUpload, isTrue);
+        expect(repo.savedConfigs.single.downloadMaxConcurrentTasks, 3);
+        expect(repo.savedConfigs.single.uploadMaxGlobalThreads, 6);
         expect(_dirtyVisible(), isFalse);
         expect(tester.takeException(), isNull);
-        // Reset dialog + confirm fits and works on phone.
-        await _enterKey(tester, _uploadRetriesKey, '80');
+        // Reset dialog + confirm fits and works on phone; visible saved state
+        // stays and hidden recommended download params follow the reset.
+        await _tapKey(tester, _skipHiddenKey);
         expect(_dirtyVisible(), isTrue);
+        _useRecommendedBasedOnCurrent(repo);
         await _tapKey(tester, _resetButtonKey);
         expect(_key(_resetDialogKey), findsOneWidget);
         expect(tester.takeException(), isNull);
@@ -1175,19 +1145,27 @@ void main() {
         await tester.pumpAndSettle();
         expect(repo.resetCalls, 1);
         expect(_dirtyVisible(), isFalse);
-        expect(_fieldText(tester, _uploadRetriesKey), '3');
-        expect(_fieldText(tester, _downloadThreadsKey), '15');
+        expect(_fieldText(tester, _dirKey), r'I:\Phone\Picked');
+        expect(_switchValue(tester, _skipHiddenKey), isTrue);
+        expect(_switchValue(tester, _skipRapidKey), isTrue);
         expect(
-          _fieldText(tester, 'settings-transfer-dir-field'),
-          r'D:\BaiduPCS\Downloads',
+          repo.currentConfig.downloadMaxGlobalThreads,
+          kDefaultDownloadMaxGlobalThreads,
         );
+        expect(
+          repo.currentConfig.downloadChunkSizeMb,
+          kDefaultDownloadChunkSizeMb,
+        );
+        expect(repo.currentConfig.downloadMaxConcurrentTasks, 5);
+        expect(repo.currentConfig.downloadMaxRetries, 3);
+        expect(repo.currentConfig.uploadMaxGlobalThreads, 6);
         expect(find.text('已恢复推荐配置并立即应用'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'English locale renders new labels/ranges/reset/picker labels and validation messages',
+      'English locale renders visible labels, hides legacy fields/strategies and validates an empty directory in English',
       (tester) async {
         final FakeSettingsRepository repo = FakeSettingsRepository();
         await _openSettings(
@@ -1196,30 +1174,23 @@ void main() {
           preferences: const AppPreferences(locale: AppLocalePreference.en),
           picker: () async => null,
         );
-        expect(find.text('Download settings'), findsOneWidget);
-        expect(find.text('Upload settings'), findsOneWidget);
-        expect(find.text('Max global download threads'), findsOneWidget);
-        expect(find.text('Max global upload threads'), findsOneWidget);
-        expect(find.text('Download chunk size (MB)'), findsOneWidget);
-        expect(find.text('Upload chunk size (MB)'), findsOneWidget);
-        expect(find.text('Download retries'), findsOneWidget);
-        expect(find.text('Upload retries'), findsOneWidget);
+        expect(find.text('Transfers & storage'), findsOneWidget);
+        expect(find.text('Upload options'), findsOneWidget);
+        expect(find.text('Download directory'), findsWidgets);
         expect(find.text('Skip hidden files'), findsOneWidget);
         expect(find.text('Skip rapid upload'), findsOneWidget);
-        expect(find.text('Range 1–64'), findsNWidgets(2));
-        expect(find.text('Range 1–32 MB'), findsOneWidget);
-        expect(find.text('Range 4–32 MB'), findsOneWidget);
         expect(find.text('Restore recommended'), findsOneWidget);
         expect(find.text('Choose folder…'), findsOneWidget);
-        await _enterKey(tester, _uploadThreadsKey, '65');
-        await _tapKey(tester, 'settings-transfer-save');
+        _expectOnlyVisibleTransferControls(tester);
+        expect(find.text('Download settings'), findsNothing);
+        expect(find.text('Upload settings'), findsNothing);
+        expect(find.text('Default download conflict strategy'), findsNothing);
+        expect(find.text('Max concurrent downloads'), findsNothing);
+        await _enterKey(tester, _dirKey, '   ');
+        await _tapKey(tester, _saveKey);
         expect(repo.saveCalls, 0);
-        expect(
-          find.text(
-            'Max global upload threads must be an integer from 1 to 64',
-          ),
-          findsOneWidget,
-        );
+        expect(_fieldError(tester, _dirKey), 'Download directory is required');
+        expect(find.text('Download directory is required'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

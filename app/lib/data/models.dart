@@ -1261,9 +1261,8 @@ abstract final class TransferStorageLimits {
 /// unknown fields inside `download`/`upload`/`conflict_strategy` survive.
 ///
 /// Strategy parsing is deliberately forgiving for unknown *string* values:
-/// they fall back to the Core defaults (download `overwrite`, upload
-/// `smart_dedup`) while the raw map still contains the original value; once
-/// the user saves, the selected (known) strategies replace those two keys.
+/// typed access falls back to Core defaults, but an unrelated settings save
+/// must not turn a newer conflict policy into an implicit overwrite.
 /// New numeric/boolean fields tolerate missing or invalid values on load by
 /// falling back to safe defaults instead of failing the whole config parse.
 class TransferStorageConfig {
@@ -1537,8 +1536,20 @@ class TransferStorageConfig {
     upload['max_retries'] = uploadMaxRetries;
     upload['skip_hidden_files'] = uploadSkipHiddenFiles;
     upload['skip_rapid_upload'] = uploadSkipRapidUpload;
-    conflict['default_download_strategy'] = downloadConflictStrategy.wireValue;
-    conflict['default_upload_strategy'] = uploadConflictStrategy.wireValue;
+    final originalDownload =
+        DownloadConflictStrategy.tryParse(
+          conflict['default_download_strategy'],
+        ) ??
+        DownloadConflictStrategy.overwrite;
+    final originalUpload =
+        UploadConflictStrategy.tryParse(conflict['default_upload_strategy']) ??
+        UploadConflictStrategy.smartDedupe;
+    if (downloadConflictStrategy != originalDownload) {
+      conflict['default_download_strategy'] = downloadConflictStrategy.wireValue;
+    }
+    if (uploadConflictStrategy != originalUpload) {
+      conflict['default_upload_strategy'] = uploadConflictStrategy.wireValue;
+    }
     updated['download'] = download;
     updated['upload'] = upload;
     updated['conflict_strategy'] = conflict;
@@ -1550,8 +1561,8 @@ class TransferStorageConfig {
 
 /// Shared local validation for real/fake settings repositories. Returns the
 /// first problem message (Chinese, matching the existing repo errors) or null.
-/// The UI performs the same per-field checks with inline localized errors and
-/// never calls the repository when any is invalid.
+/// The UI edits only the directory and upload switches. Keep validating the
+/// complete config here for callers that supply custom transfer limits.
 String? transferStorageValidationMessage(TransferStorageConfig config) {
   if (config.downloadDir.trim().isEmpty) return '下载目录不能为空';
   if (config.downloadMaxConcurrentTasks <= 0) {

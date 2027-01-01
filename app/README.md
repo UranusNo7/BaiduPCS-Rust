@@ -1844,7 +1844,11 @@ fallback、`DesktopShellController` 隐藏→退出清理集成）；`test/taskb
 - 概览为客户端从已加载数据计算：异常链接只计 `link_invalid=true`（仅连续失败而未标记失效的卡不增加该计数）；running 计所有已加载且 isActive 的运行条数（不是去重订阅数）；未展开的订阅其运行/子任务不纳入统计（页面 note 已说明）；刷新失败保留的旧数据仍参与统计。`hasMore` 对运行历史以「本页返回数 == pageSize」推断（Core 无 total）；若最后一页恰为整页会先显示「加载更多」，再请求到空页才隐藏；明细使用真实 total，`hasMore = 累计条数 < total`。Fake `resume` 只内存清标记+加 running run，不模拟真实失败/挂起/pending_resume 状态；Fake `trigger` 只拒绝 link_invalid，不模拟真实「已有运行」冲突；Fake `cancelScan` 只改 run 状态+清本地子任务，不取消真实转存/下载任务；Fake `deleteSubscription` 不做运行中校验；Fake `previewCron` 不计算时区/真实时间。真实语义以 Core 为准。
 - 密码仅在模型内存中（不持久化明文到页面/日志）；页面从不显示密码值仅显示「已设提取码」。无凭证/密钥导出导入。Android 实机未验证（已有 400×860 手机 Widget 覆盖）；不启动模拟器、不构建 Android。未 commit。
 
-## 设置页「传输与存储」增强（最新，优先于上文旧「5 项 / 无目录选择器 / 未接 reset」描述）
+## 设置页「传输与存储」
+
+客户端只显示下载目录、跳过隐藏文件和跳过秒传。默认由 Core 按账号等级分配上下行线程和并发任务数，失败默认重试 3 次，分片由传输引擎管理。已有账号自定义配置继续生效。修改目录或上传开关不会重置同名文件处理策略；单次上传仍可在上传面板选择冲突策略。恢复推荐配置只调整全局下载推荐参数。
+
+### 历史版本：传输设置扩展（以下为精简前的控件和测试记录）
 
 ### 改动文件与范围
 - 修改：`lib/data/models.dart`（新字段/限制/`ConfigResetResult`/共享校验）、`lib/data/repositories.dart`（`SettingsRepository.resetToRecommended`）、`lib/data/ffi/ffi_settings_repository.dart`（reset/config JSON 重载与扩展校验）、`lib/data/fake_settings_repository.dart`（推荐预设/重置/扩展校验）、`lib/data/providers.dart`（目录选择器 provider）、`lib/main.dart`（Windows 原生目录选择器注入）、`lib/features/settings/transfer_storage_section.dart`（分组、新字段、选择器、恢复推荐配置）、`lib/core/l10n/app_strings.dart`（新增双语文案）、`integration_test/ffi_data_smoke_test.dart`（扩展只读 settings 断言）、`test/settings_expand_repository_test.dart`、`test/settings_expand_test.dart`（新增），以及 `test/settings_repository_test.dart` 仅更新旧「新字段缺失/非法安全默认」断言（原 `isNull` → 默认值，不弱化其他旧断言）。`test/settings_config_test.dart` 未改且全部通过。README 本节。

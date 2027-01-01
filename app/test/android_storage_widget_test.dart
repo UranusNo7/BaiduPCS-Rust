@@ -19,9 +19,9 @@ const String _publicDir = '/storage/emulated/0/Download/BaiduPCS';
 const String _legacyDir = '$_home/downloads';
 
 Map<String, dynamic> _rawWithDir(String? dir) {
-  final Map<String, dynamic> raw =
-      jsonDecode(jsonEncode(defaultSettingsRawConfig()))
-          as Map<String, dynamic>;
+  final Map<String, dynamic> raw = jsonDecode(
+    jsonEncode(defaultSettingsRawConfig()),
+  ) as Map<String, dynamic>;
   final Map<String, dynamic> download = Map<String, dynamic>.from(
     raw['download'] as Map,
   );
@@ -93,11 +93,7 @@ class _SharedStore implements SettingsRepository, AndroidStorageConfigApi {
 }
 
 class _Harness {
-  _Harness({
-    required this.app,
-    required this.platform,
-    required this.store,
-  });
+  _Harness({required this.app, required this.platform, required this.store});
 
   final AppHarness app;
   final FakeAndroidStoragePlatform platform;
@@ -161,13 +157,8 @@ Future<_Harness> _pumpPickerSettings(
   await tester.pump();
   final FakeAndroidStoragePlatform platformFake =
       platform ??
-      FakeAndroidStoragePlatform(
-        permitted: true,
-        pickedPaths: pickedPaths,
-      );
-  final _SharedStore store = _SharedStore(
-    jsonEncode(_rawWithDir(_legacyDir)),
-  );
+      FakeAndroidStoragePlatform(permitted: true, pickedPaths: pickedPaths);
+  final _SharedStore store = _SharedStore(jsonEncode(_rawWithDir(_legacyDir)));
   final AppHarness app = await pumpTestApp(
     tester,
     size: size,
@@ -224,6 +215,9 @@ bool _buttonEnabled(WidgetTester tester, String key) {
 bool _dirtyVisible() =>
     _key('settings-transfer-dirty-indicator').evaluate().isNotEmpty;
 
+bool _switchValue(WidgetTester tester, String key) =>
+    tester.widget<Switch>(_key(key)).value;
+
 String _buttonText(WidgetTester tester, String key) {
   final Finder text = find.descendant(
     of: _key(key),
@@ -233,7 +227,8 @@ String _buttonText(WidgetTester tester, String key) {
 }
 
 String _storeDownloadDir(_SharedStore store) {
-  return ((store.rawMap['download'] as Map)['download_dir'] as String?)?.trim() ??
+  return ((store.rawMap['download'] as Map)['download_dir'] as String?)
+          ?.trim() ??
       '';
 }
 
@@ -243,10 +238,7 @@ void main() {
       'first launch unauthorized shows explanation dialog with Download/BaiduPCS and grant/later actions; no ensure/config calls yet; app shell still present',
       (tester) async {
         final _Harness h = await _pumpAndroid(tester, permitted: false);
-        expect(
-          _key('android-storage-permission-dialog'),
-          findsOneWidget,
-        );
+        expect(_key('android-storage-permission-dialog'), findsOneWidget);
         expect(
           find.descendant(
             of: _key('android-storage-permission-dialog'),
@@ -254,10 +246,7 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(
-          find.textContaining('Download/BaiduPCS'),
-          findsWidgets,
-        );
+        expect(find.textContaining('Download/BaiduPCS'), findsWidgets);
         expect(find.textContaining('所有文件访问权限'), findsWidgets);
         expect(find.text('去授权'), findsOneWidget);
         expect(find.text('稍后'), findsOneWidget);
@@ -296,16 +285,13 @@ void main() {
         await tester.pump();
         expect(platform.requestPermissionCalls, 1);
         expect(h.state.status, AndroidStorageStatus.requestingPermission);
-        expect(_buttonEnabled(tester, 'android-storage-primary-button'), isFalse);
+        expect(
+          _buttonEnabled(tester, 'android-storage-primary-button'),
+          isFalse,
+        );
         expect(_buttonEnabled(tester, 'android-storage-later-button'), isFalse);
-        expect(
-          _key('android-storage-busy-label'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('正在打开系统授权页面…'),
-          findsOneWidget,
-        );
+        expect(_key('android-storage-busy-label'), findsOneWidget);
+        expect(find.text('正在打开系统授权页面…'), findsOneWidget);
         expect(find.byType(CircularProgressIndicator), findsWidgets);
         expect(platform.ensureDirectoryCalls, 0);
         expect(h.store.updateConfigCalls, 0);
@@ -339,10 +325,7 @@ void main() {
           greaterThanOrEqualTo(1),
         );
         // The success SnackBar appears when the root has a ScaffoldMessenger.
-        expect(
-          find.text('已授予存储权限，下载目录已设为 Download/BaiduPCS'),
-          findsOneWidget,
-        );
+        expect(find.text('已授予存储权限，下载目录已设为 Download/BaiduPCS'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -365,10 +348,7 @@ void main() {
         expect(h.store.getConfigCalls, 0);
         expect(h.store.updateConfigCalls, 0);
         expect(_key('android-storage-permission-dialog'), findsOneWidget);
-        expect(
-          _key('android-storage-permission-denied'),
-          findsOneWidget,
-        );
+        expect(_key('android-storage-permission-denied'), findsOneWidget);
         expect(find.textContaining('尚未获得「所有文件访问权限」'), findsOneWidget);
         expect(_buttonText(tester, 'android-storage-primary-button'), '重试授权');
         expect(find.text('重试授权'), findsOneWidget);
@@ -389,10 +369,7 @@ void main() {
         expect(_key('android-storage-settings-notice'), findsOneWidget);
         expect(find.text('公共下载目录'), findsWidgets);
         expect(find.textContaining('所有文件访问权限'), findsWidgets);
-        expect(
-          _key('android-storage-settings-authorize'),
-          findsOneWidget,
-        );
+        expect(_key('android-storage-settings-authorize'), findsOneWidget);
         await _ensureVisible(tester, _key('settings-transfer-dir-field'));
         expect(_fieldText(tester, 'settings-transfer-dir-field'), _legacyDir);
 
@@ -440,7 +417,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(platform.requestPermissionCalls, 1);
         expect(h.state.status, AndroidStorageStatus.error);
-        expect(h.state.failureStage, AndroidStorageFailureStage.permissionRequest);
+        expect(
+          h.state.failureStage,
+          AndroidStorageFailureStage.permissionRequest,
+        );
         expect(h.state.errorCode, 'activity_unavailable');
         expect(_key('android-storage-permission-dialog'), findsOneWidget);
         expect(find.text('下载文件夹尚未就绪'), findsOneWidget);
@@ -489,10 +469,7 @@ void main() {
         expect(_storeDownloadDir(store), _legacyDir);
         expect(_key('android-storage-permission-dialog'), findsOneWidget);
         expect(find.text('下载文件夹尚未就绪'), findsOneWidget);
-        expect(
-          find.textContaining('配置为只读，无法保存'),
-          findsOneWidget,
-        );
+        expect(find.textContaining('配置为只读，无法保存'), findsOneWidget);
         expect(_buttonText(tester, 'android-storage-primary-button'), '重试');
 
         store.updateError = null;
@@ -615,7 +592,10 @@ void main() {
           platform: platform,
         );
         expect(_key('settings-pick-download-dir'), findsOneWidget);
-        expect(tester.widget(_key('settings-pick-download-dir')), isA<OutlinedButton>());
+        expect(
+          tester.widget(_key('settings-pick-download-dir')),
+          isA<OutlinedButton>(),
+        );
         expect(_buttonEnabled(tester, 'settings-pick-download-dir'), isTrue);
         await _ensureVisible(tester, _key('settings-transfer-dir-field'));
         expect(_fieldText(tester, 'settings-transfer-dir-field'), _legacyDir);
@@ -631,10 +611,7 @@ void main() {
         expect(platform.ensureDirectoryCalls, 0);
         expect(h.store.saveCalls, 0);
         expect(find.textContaining('需要授予“所有文件访问权限”才能选择公共文件夹'), findsOneWidget);
-        expect(
-          find.text('无法打开目录选择器，请检查系统权限或直接输入路径'),
-          findsNothing,
-        );
+        expect(find.text('无法打开目录选择器，请检查系统权限或直接输入路径'), findsNothing);
         await _ensureVisible(tester, _key('settings-transfer-dir-field'));
         expect(_fieldText(tester, 'settings-transfer-dir-field'), _legacyDir);
         expect(_dirtyVisible(), isFalse);
@@ -650,9 +627,7 @@ void main() {
         final FakeAndroidStoragePlatform platform = FakeAndroidStoragePlatform(
           permitted: false,
           requestResult: true,
-          pickedPaths: <String?>[
-            '  /storage/emulated/0/Download/PickedDocs  ',
-          ],
+          pickedPaths: <String?>['  /storage/emulated/0/Download/PickedDocs  '],
         );
         final _Harness h = await _pumpPickerSettings(
           tester,
@@ -687,7 +662,10 @@ void main() {
           h.store.savedConfigs.single.downloadDir,
           '/storage/emulated/0/Download/PickedDocs',
         );
-        expect(_storeDownloadDir(h.store), '/storage/emulated/0/Download/PickedDocs');
+        expect(
+          _storeDownloadDir(h.store),
+          '/storage/emulated/0/Download/PickedDocs',
+        );
         expect(_dirtyVisible(), isFalse);
         expect(tester.takeException(), isNull);
       },
@@ -727,8 +705,8 @@ void main() {
         expect(_dirtyVisible(), isFalse);
         expect(_buttonEnabled(tester, 'settings-transfer-save'), isFalse);
 
-        // Dirty from another field must survive unsupported provider error.
-        await _enterKey(tester, 'settings-transfer-download-threads-field', '22');
+        // Dirty from another visible control must survive unsupported provider error.
+        await _tapKey(tester, 'settings-transfer-upload-skip-hidden-switch');
         platform.pickedPaths.add('/storage/emulated/0/Download/Unsupported');
         platform.pickError = const AndroidStorageException(
           'unsupported_provider',
@@ -736,13 +714,13 @@ void main() {
         );
         await _tapKey(tester, 'settings-pick-download-dir');
         expect(find.text('请选择手机内部存储中的文件夹'), findsOneWidget);
-        expect(
-          find.text('无法打开目录选择器，请检查系统权限或直接输入路径'),
-          findsNothing,
-        );
+        expect(find.text('无法打开目录选择器，请检查系统权限或直接输入路径'), findsNothing);
         await _ensureVisible(tester, _key('settings-transfer-dir-field'));
         expect(_fieldText(tester, 'settings-transfer-dir-field'), _legacyDir);
-        expect(_fieldText(tester, 'settings-transfer-download-threads-field'), '22');
+        expect(
+          _switchValue(tester, 'settings-transfer-upload-skip-hidden-switch'),
+          isTrue,
+        );
         expect(_dirtyVisible(), isTrue);
         expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
         expect(h.store.saveCalls, 0);
@@ -767,7 +745,32 @@ void main() {
         expect(_buttonEnabled(tester, 'settings-transfer-save'), isTrue);
         await _tapKey(tester, 'settings-transfer-save');
         expect(h.store.saveCalls, 1);
-        expect(h.store.savedConfigs.single.downloadDir, '/storage/emulated/0/ManualDocs');
+        expect(
+          h.store.savedConfigs.single.downloadDir,
+          '/storage/emulated/0/ManualDocs',
+        );
+        // Saving the visible directory must not disturb the hidden legacy
+        // transfer parameters or conflict strategies.
+        final Map<String, dynamic> savedRaw = h.store.rawMap;
+        final Map<String, dynamic> download =
+            savedRaw['download'] as Map<String, dynamic>;
+        final Map<String, dynamic> upload =
+            savedRaw['upload'] as Map<String, dynamic>;
+        final Map<String, dynamic> conflict =
+            savedRaw['conflict_strategy'] as Map<String, dynamic>;
+        expect(download['max_concurrent_tasks'], 3);
+        expect(download['max_global_threads'], 8);
+        expect(download['chunk_size_mb'], 16);
+        expect(download['max_retries'], 3);
+        expect(download['custom_download_flag'], 'keep-download-flag');
+        expect(upload['max_concurrent_tasks'], 2);
+        expect(upload['max_global_threads'], 6);
+        expect(upload['chunk_size_mb'], 4);
+        expect(upload['max_retries'], 3);
+        expect(upload['skip_hidden_files'], isFalse);
+        expect(upload['skip_rapid_upload'], isFalse);
+        expect(conflict['default_download_strategy'], 'overwrite');
+        expect(conflict['default_upload_strategy'], 'smart_dedup');
         expect(_dirtyVisible(), isFalse);
         expect(tester.takeException(), isNull);
       },

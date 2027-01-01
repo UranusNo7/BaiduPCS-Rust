@@ -66,14 +66,6 @@ class _TransferStorageForm extends StatefulWidget {
 
 class _TransferStorageFormState extends State<_TransferStorageForm> {
   late final TextEditingController _dirController;
-  late final TextEditingController _downloadController;
-  late final TextEditingController _uploadController;
-  late final TextEditingController _downloadThreadsController;
-  late final TextEditingController _downloadChunkController;
-  late final TextEditingController _downloadRetriesController;
-  late final TextEditingController _uploadThreadsController;
-  late final TextEditingController _uploadChunkController;
-  late final TextEditingController _uploadRetriesController;
 
   bool _loading = true;
   bool _saving = false;
@@ -83,19 +75,8 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
   String? _saveError;
   String? _resetError;
   String? _dirError;
-  String? _downloadError;
-  String? _uploadError;
-  String? _downloadThreadsError;
-  String? _downloadChunkError;
-  String? _downloadRetriesError;
-  String? _uploadThreadsError;
-  String? _uploadChunkError;
-  String? _uploadRetriesError;
   TransferStorageConfig? _baseline;
   ConfigSaveResult? _warning;
-  DownloadConflictStrategy _downloadStrategy =
-      DownloadConflictStrategy.overwrite;
-  UploadConflictStrategy _uploadStrategy = UploadConflictStrategy.smartDedupe;
   bool _uploadSkipHiddenFiles = false;
   bool _uploadSkipRapidUpload = false;
 
@@ -105,28 +86,12 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
   void initState() {
     super.initState();
     _dirController = TextEditingController();
-    _downloadController = TextEditingController();
-    _uploadController = TextEditingController();
-    _downloadThreadsController = TextEditingController();
-    _downloadChunkController = TextEditingController();
-    _downloadRetriesController = TextEditingController();
-    _uploadThreadsController = TextEditingController();
-    _uploadChunkController = TextEditingController();
-    _uploadRetriesController = TextEditingController();
     unawaited(_load());
   }
 
   @override
   void dispose() {
     _dirController.dispose();
-    _downloadController.dispose();
-    _uploadController.dispose();
-    _downloadThreadsController.dispose();
-    _downloadChunkController.dispose();
-    _downloadRetriesController.dispose();
-    _uploadThreadsController.dispose();
-    _uploadChunkController.dispose();
-    _uploadRetriesController.dispose();
     super.dispose();
   }
 
@@ -144,14 +109,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
         _loading = true;
         _loadError = null;
         _dirError = null;
-        _downloadError = null;
-        _uploadError = null;
-        _downloadThreadsError = null;
-        _downloadChunkError = null;
-        _downloadRetriesError = null;
-        _uploadThreadsError = null;
-        _uploadChunkError = null;
-        _uploadRetriesError = null;
         _saveError = null;
         _resetError = null;
       });
@@ -177,27 +134,9 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
   void _applyBaseline(TransferStorageConfig config) {
     _baseline = config;
     _dirController.text = config.downloadDir;
-    _downloadController.text = '${config.downloadMaxConcurrentTasks}';
-    _uploadController.text = '${config.uploadMaxConcurrentTasks}';
-    _downloadThreadsController.text = '${config.downloadMaxGlobalThreads}';
-    _downloadChunkController.text = '${config.downloadChunkSizeMb}';
-    _downloadRetriesController.text = '${config.downloadMaxRetries}';
-    _uploadThreadsController.text = '${config.uploadMaxGlobalThreads}';
-    _uploadChunkController.text = '${config.uploadChunkSizeMb}';
-    _uploadRetriesController.text = '${config.uploadMaxRetries}';
-    _downloadStrategy = config.downloadConflictStrategy;
-    _uploadStrategy = config.uploadConflictStrategy;
     _uploadSkipHiddenFiles = config.uploadSkipHiddenFiles;
     _uploadSkipRapidUpload = config.uploadSkipRapidUpload;
     _dirError = null;
-    _downloadError = null;
-    _uploadError = null;
-    _downloadThreadsError = null;
-    _downloadChunkError = null;
-    _downloadRetriesError = null;
-    _uploadThreadsError = null;
-    _uploadChunkError = null;
-    _uploadRetriesError = null;
     _saveError = null;
     _resetError = null;
   }
@@ -206,23 +145,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
     final TransferStorageConfig? baseline = _baseline;
     if (baseline == null) return false;
     return _dirController.text.trim() != baseline.downloadDir ||
-        _downloadController.text.trim() !=
-            '${baseline.downloadMaxConcurrentTasks}' ||
-        _uploadController.text.trim() !=
-            '${baseline.uploadMaxConcurrentTasks}' ||
-        _downloadThreadsController.text.trim() !=
-            '${baseline.downloadMaxGlobalThreads}' ||
-        _downloadChunkController.text.trim() !=
-            '${baseline.downloadChunkSizeMb}' ||
-        _downloadRetriesController.text.trim() !=
-            '${baseline.downloadMaxRetries}' ||
-        _uploadThreadsController.text.trim() !=
-            '${baseline.uploadMaxGlobalThreads}' ||
-        _uploadChunkController.text.trim() != '${baseline.uploadChunkSizeMb}' ||
-        _uploadRetriesController.text.trim() !=
-            '${baseline.uploadMaxRetries}' ||
-        _downloadStrategy != baseline.downloadConflictStrategy ||
-        _uploadStrategy != baseline.uploadConflictStrategy ||
         _uploadSkipHiddenFiles != baseline.uploadSkipHiddenFiles ||
         _uploadSkipRapidUpload != baseline.uploadSkipRapidUpload;
   }
@@ -234,20 +156,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
       // A previous path warning describes the old download directory; editing
       // the directory invalidates it. Other field edits keep the warning.
       _warning = null;
-    });
-  }
-
-  void _onNumberChanged(String _) {
-    setState(() {
-      _downloadError = null;
-      _uploadError = null;
-      _downloadThreadsError = null;
-      _downloadChunkError = null;
-      _downloadRetriesError = null;
-      _uploadThreadsError = null;
-      _uploadChunkError = null;
-      _uploadRetriesError = null;
-      _saveError = null;
     });
   }
 
@@ -389,37 +297,13 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
     if (baseline == null) return;
     setState(() {
       _dirController.text = baseline.downloadDir;
-      _downloadController.text = '${baseline.downloadMaxConcurrentTasks}';
-      _uploadController.text = '${baseline.uploadMaxConcurrentTasks}';
-      _downloadThreadsController.text = '${baseline.downloadMaxGlobalThreads}';
-      _downloadChunkController.text = '${baseline.downloadChunkSizeMb}';
-      _downloadRetriesController.text = '${baseline.downloadMaxRetries}';
-      _uploadThreadsController.text = '${baseline.uploadMaxGlobalThreads}';
-      _uploadChunkController.text = '${baseline.uploadChunkSizeMb}';
-      _uploadRetriesController.text = '${baseline.uploadMaxRetries}';
-      _downloadStrategy = baseline.downloadConflictStrategy;
-      _uploadStrategy = baseline.uploadConflictStrategy;
       _uploadSkipHiddenFiles = baseline.uploadSkipHiddenFiles;
       _uploadSkipRapidUpload = baseline.uploadSkipRapidUpload;
       _dirError = null;
-      _downloadError = null;
-      _uploadError = null;
-      _downloadThreadsError = null;
-      _downloadChunkError = null;
-      _downloadRetriesError = null;
-      _uploadThreadsError = null;
-      _uploadChunkError = null;
-      _uploadRetriesError = null;
       _saveError = null;
       _resetError = null;
       _warning = null;
     });
-  }
-
-  int? _parseIntInRange(String raw, int min, int max) {
-    final int? value = int.tryParse(raw.trim());
-    if (value == null || value < min || value > max) return null;
-    return value;
   }
 
   Future<void> _submit() async {
@@ -428,101 +312,22 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
     if (baseline == null) return;
     final AppStrings s = AppStrings.of(context);
     final String dir = _dirController.text.trim();
-    final int? download = int.tryParse(_downloadController.text.trim());
-    final int? upload = int.tryParse(_uploadController.text.trim());
-    final int? downloadThreads = _parseIntInRange(
-      _downloadThreadsController.text,
-      TransferStorageLimits.threadsMin,
-      TransferStorageLimits.threadsMax,
-    );
-    final int? downloadChunk = _parseIntInRange(
-      _downloadChunkController.text,
-      TransferStorageLimits.downloadChunkMinMb,
-      TransferStorageLimits.downloadChunkMaxMb,
-    );
-    final int? downloadRetries = _parseIntInRange(
-      _downloadRetriesController.text,
-      TransferStorageLimits.retriesMin,
-      TransferStorageLimits.retriesMax,
-    );
-    final int? uploadThreads = _parseIntInRange(
-      _uploadThreadsController.text,
-      TransferStorageLimits.threadsMin,
-      TransferStorageLimits.threadsMax,
-    );
-    final int? uploadChunk = _parseIntInRange(
-      _uploadChunkController.text,
-      TransferStorageLimits.uploadChunkMinMb,
-      TransferStorageLimits.uploadChunkMaxMb,
-    );
-    final int? uploadRetries = _parseIntInRange(
-      _uploadRetriesController.text,
-      TransferStorageLimits.retriesMin,
-      TransferStorageLimits.retriesMax,
-    );
     final String? dirError = dir.isEmpty
         ? s.settingsTransferDownloadDirRequired
         : null;
-    final String? downloadError = download == null || download <= 0
-        ? s.settingsTransferDownloadConcurrencyInvalid
-        : null;
-    final String? uploadError = upload == null || upload <= 0
-        ? s.settingsTransferUploadConcurrencyInvalid
-        : null;
-    final String? downloadThreadsError = downloadThreads == null
-        ? s.settingsTransferDownloadThreadsInvalid
-        : null;
-    final String? downloadChunkError = downloadChunk == null
-        ? s.settingsTransferDownloadChunkInvalid
-        : null;
-    final String? downloadRetriesError = downloadRetries == null
-        ? s.settingsTransferDownloadRetriesInvalid
-        : null;
-    final String? uploadThreadsError = uploadThreads == null
-        ? s.settingsTransferUploadThreadsInvalid
-        : null;
-    final String? uploadChunkError = uploadChunk == null
-        ? s.settingsTransferUploadChunkInvalid
-        : null;
-    final String? uploadRetriesError = uploadRetries == null
-        ? s.settingsTransferUploadRetriesInvalid
-        : null;
-    if (dirError != null ||
-        downloadError != null ||
-        uploadError != null ||
-        downloadThreadsError != null ||
-        downloadChunkError != null ||
-        downloadRetriesError != null ||
-        uploadThreadsError != null ||
-        uploadChunkError != null ||
-        uploadRetriesError != null) {
+    if (dirError != null) {
       setState(() {
         _dirError = dirError;
-        _downloadError = downloadError;
-        _uploadError = uploadError;
-        _downloadThreadsError = downloadThreadsError;
-        _downloadChunkError = downloadChunkError;
-        _downloadRetriesError = downloadRetriesError;
-        _uploadThreadsError = uploadThreadsError;
-        _uploadChunkError = uploadChunkError;
-        _uploadRetriesError = uploadRetriesError;
         _saveError = null;
       });
       return;
     }
 
+    // Only patch the controls shown on this page. The hidden transfer
+    // parameters (concurrency, threads, chunk sizes, retries and conflict
+    // strategies) keep their loaded values instead of reverting to defaults.
     final TransferStorageConfig edited = baseline.copyWith(
       downloadDir: dir,
-      downloadConflictStrategy: _downloadStrategy,
-      uploadConflictStrategy: _uploadStrategy,
-      downloadMaxConcurrentTasks: download!,
-      uploadMaxConcurrentTasks: upload!,
-      downloadMaxGlobalThreads: downloadThreads!,
-      downloadChunkSizeMb: downloadChunk!,
-      downloadMaxRetries: downloadRetries!,
-      uploadMaxGlobalThreads: uploadThreads!,
-      uploadChunkSizeMb: uploadChunk!,
-      uploadMaxRetries: uploadRetries!,
       uploadSkipHiddenFiles: _uploadSkipHiddenFiles,
       uploadSkipRapidUpload: _uploadSkipRapidUpload,
     );
@@ -531,14 +336,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
       _saveError = null;
       _resetError = null;
       _dirError = null;
-      _downloadError = null;
-      _uploadError = null;
-      _downloadThreadsError = null;
-      _downloadChunkError = null;
-      _downloadRetriesError = null;
-      _uploadThreadsError = null;
-      _uploadChunkError = null;
-      _uploadRetriesError = null;
     });
     try {
       final ConfigSaveResult result = await widget.repository.save(edited);
@@ -565,22 +362,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
       });
       AppSnackBar.show(context, message, isError: true);
     }
-  }
-
-  String _downloadStrategyLabel(AppStrings s, DownloadConflictStrategy value) {
-    return switch (value) {
-      DownloadConflictStrategy.overwrite => s.settingsStrategyOverwrite,
-      DownloadConflictStrategy.skip => s.settingsStrategySkip,
-      DownloadConflictStrategy.autoRename => s.settingsStrategyAutoRename,
-    };
-  }
-
-  String _uploadStrategyLabel(AppStrings s, UploadConflictStrategy value) {
-    return switch (value) {
-      UploadConflictStrategy.smartDedupe => s.settingsStrategySmartDedupe,
-      UploadConflictStrategy.autoRename => s.settingsStrategyAutoRename,
-      UploadConflictStrategy.overwrite => s.settingsStrategyOverwrite,
-    };
   }
 
   @override
@@ -645,8 +426,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         _buildDirectoryField(s, palette),
-        const SizedBox(height: AppSpacing.lg),
-        _buildDownloadGroup(s, palette),
         const SizedBox(height: AppSpacing.lg),
         _buildUploadGroup(s, palette),
         if (warning != null) ...<Widget>[
@@ -902,163 +681,12 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
     );
   }
 
-  Widget _buildDownloadGroup(AppStrings s, AppPalette palette) {
-    return _buildGroup(
-      title: s.settingsTransferDownloadGroupTitle,
-      icon: Icons.download_rounded,
-      palette: palette,
-      children: <Widget>[
-        _FieldLabel(text: s.settingsTransferDownloadStrategy),
-        const SizedBox(height: AppSpacing.sm),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            for (final DownloadConflictStrategy value
-                in DownloadConflictStrategy.values)
-              ChoiceChip(
-                key: ValueKey<String>(
-                  'settings-transfer-download-strategy-${value.wireValue}',
-                ),
-                label: Text(_downloadStrategyLabel(s, value)),
-                selected: _downloadStrategy == value,
-                onSelected: _busy
-                    ? null
-                    : (_) => setState(() => _downloadStrategy = value),
-              ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.md),
-        _buildFieldsGrid(<Widget>[
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-download-concurrency-field',
-            ),
-            label: s.settingsTransferDownloadConcurrency,
-            hint: s.settingsTransferConcurrencyHint,
-            controller: _downloadController,
-            enabled: !_busy,
-            errorText: _downloadError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-download-threads-field',
-            ),
-            label: s.settingsTransferDownloadThreads,
-            hint: '',
-            helperText: s.settingsTransferRangeThreads,
-            controller: _downloadThreadsController,
-            enabled: !_busy,
-            errorText: _downloadThreadsError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-download-chunk-size-field',
-            ),
-            label: s.settingsTransferDownloadChunkSize,
-            hint: '',
-            helperText: s.settingsTransferRangeDownloadChunk,
-            controller: _downloadChunkController,
-            enabled: !_busy,
-            errorText: _downloadChunkError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-download-retries-field',
-            ),
-            label: s.settingsTransferDownloadRetries,
-            hint: '',
-            helperText: s.settingsTransferRangeRetries,
-            controller: _downloadRetriesController,
-            enabled: !_busy,
-            errorText: _downloadRetriesError,
-            onChanged: _onNumberChanged,
-          ),
-        ]),
-      ],
-    );
-  }
-
   Widget _buildUploadGroup(AppStrings s, AppPalette palette) {
     return _buildGroup(
       title: s.settingsTransferUploadGroupTitle,
       icon: Icons.upload_rounded,
       palette: palette,
       children: <Widget>[
-        _FieldLabel(text: s.settingsTransferUploadStrategy),
-        const SizedBox(height: AppSpacing.sm),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            for (final UploadConflictStrategy value
-                in UploadConflictStrategy.values)
-              ChoiceChip(
-                key: ValueKey<String>(
-                  'settings-transfer-upload-strategy-${value.wireValue}',
-                ),
-                label: Text(_uploadStrategyLabel(s, value)),
-                selected: _uploadStrategy == value,
-                onSelected: _busy
-                    ? null
-                    : (_) => setState(() => _uploadStrategy = value),
-              ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.md),
-        _buildFieldsGrid(<Widget>[
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-upload-concurrency-field',
-            ),
-            label: s.settingsTransferUploadConcurrency,
-            hint: s.settingsTransferConcurrencyHint,
-            controller: _uploadController,
-            enabled: !_busy,
-            errorText: _uploadError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-upload-threads-field',
-            ),
-            label: s.settingsTransferUploadThreads,
-            hint: '',
-            helperText: s.settingsTransferRangeThreads,
-            controller: _uploadThreadsController,
-            enabled: !_busy,
-            errorText: _uploadThreadsError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-upload-chunk-size-field',
-            ),
-            label: s.settingsTransferUploadChunkSize,
-            hint: '',
-            helperText: s.settingsTransferRangeUploadChunk,
-            controller: _uploadChunkController,
-            enabled: !_busy,
-            errorText: _uploadChunkError,
-            onChanged: _onNumberChanged,
-          ),
-          _NumberField(
-            fieldKey: const ValueKey<String>(
-              'settings-transfer-upload-retries-field',
-            ),
-            label: s.settingsTransferUploadRetries,
-            hint: '',
-            helperText: s.settingsTransferRangeRetries,
-            controller: _uploadRetriesController,
-            enabled: !_busy,
-            errorText: _uploadRetriesError,
-            onChanged: _onNumberChanged,
-          ),
-        ]),
-        const SizedBox(height: AppSpacing.md),
         _buildUploadSwitchRow(
           switchKey: const ValueKey<String>(
             'settings-transfer-upload-skip-hidden-switch',
@@ -1081,26 +709,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
           palette: palette,
         ),
       ],
-    );
-  }
-
-  Widget _buildFieldsGrid(List<Widget> fields) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        const double gap = AppSpacing.md;
-        final bool twoColumns = constraints.maxWidth >= 520;
-        final double width = twoColumns
-            ? (constraints.maxWidth - gap) / 2 - 0.5
-            : constraints.maxWidth;
-        return Wrap(
-          spacing: gap,
-          runSpacing: gap,
-          children: <Widget>[
-            for (final Widget field in fields)
-              SizedBox(width: width, child: field),
-          ],
-        );
-      },
     );
   }
 
@@ -1192,67 +800,6 @@ class _TransferStorageFormState extends State<_TransferStorageForm> {
             onChanged: _busy ? null : onChanged,
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _FieldLabel extends StatelessWidget {
-  const _FieldLabel({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final AppPalette palette = context.palette;
-    return Text(
-      text,
-      style: TextStyle(
-        fontSize: 12.5,
-        fontWeight: FontWeight.w600,
-        color: palette.textPrimary,
-      ),
-    );
-  }
-}
-
-class _NumberField extends StatelessWidget {
-  const _NumberField({
-    required this.fieldKey,
-    required this.label,
-    required this.hint,
-    required this.controller,
-    required this.enabled,
-    required this.errorText,
-    required this.onChanged,
-    this.helperText,
-  });
-
-  final Key fieldKey;
-  final String label;
-  final String hint;
-  final TextEditingController controller;
-  final bool enabled;
-  final String? errorText;
-  final ValueChanged<String> onChanged;
-  final String? helperText;
-
-  @override
-  Widget build(BuildContext context) {
-    return TextField(
-      key: fieldKey,
-      controller: controller,
-      enabled: enabled,
-      keyboardType: const TextInputType.numberWithOptions(decimal: false),
-      onChanged: onChanged,
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint.isEmpty ? null : hint,
-        helperText: helperText,
-        helperMaxLines: 2,
-        errorText: errorText,
-        errorMaxLines: 3,
-        prefixIcon: const Icon(Icons.tune_rounded, size: 19),
       ),
     );
   }
